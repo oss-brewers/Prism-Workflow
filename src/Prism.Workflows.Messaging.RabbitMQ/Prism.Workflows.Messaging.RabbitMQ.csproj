@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RootNamespace>Prism.Workflows.Messaging.RabbitMQ</RootNamespace>
     <AssemblyName>Prism.Workflows.Messaging.RabbitMQ</AssemblyName>
@@ -6,14 +6,14 @@
 
   <PropertyGroup Label="Package">
     <IsPackable>true</IsPackable>
-    <PackageId>OssBrewers.Prism.Workflows.Messaging.RabbitMQ</PackageId>
-    <Version>2.0.0</Version>
-    <Title>Prism Workflow - RabbitMQ messaging adapter</Title>
+    <PackageId>PrismAI.Workflow.Messaging.RabbitMQ</PackageId>
+    <Version>1.0.0</Version>
+    <Title>Prism AI Workflow - RabbitMQ messaging adapter</Title>
     <Authors>OSS Brewers</Authors>
     <Company>oss-brewers</Company>
-    <Product>Prism Workflow</Product>
+    <Product>Prism AI Workflow</Product>
     <Description>
-      RabbitMQ adapter for Prism.Workflows: a topic-exchange workflow event broker for domain events and control
+      RabbitMQ adapter for Prism AI Workflow: a topic-exchange workflow event broker for domain events and control
       signals. One call, AddRabbitMqMessaging, replaces the framework's in-process messaging adapter, so
       workflows in separate services can publish and subscribe to each other.
     </Description>

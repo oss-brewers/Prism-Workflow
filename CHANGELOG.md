@@ -1,28 +1,30 @@
 # Changelog
 
-All notable changes to the `OssBrewers.Prism.Workflows` packages are recorded here: the framework, its store
+All notable changes to the `PrismAI.Workflow` packages are recorded here: the framework, its store
 contracts (`.Testing`) and the infrastructure adapters (`.Stores.SqlServer`, `.Cache.Redis`,
 `.Messaging.RabbitMQ`), which share one version. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the packages use
-[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Versions before 2.0.0 were published as
-Prism Flowline, under the package IDs `OssBrewers.Prism.Flowline.*`, and their entries keep that name.
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 2.0.0 - Unreleased
+Prism Workflow starts its own version line at 1.0.0. It continues **Prism Flowline**, whose releases 1.0.0 to
+1.1.1 were published under the package IDs `OssBrewers.Prism.Flowline.*`. Their entries follow Prism Workflow's,
+under the heading Prism Flowline.
 
-Prism Flowline is now **Prism Workflow**, a name that says what it offers, and the packages move from MIT to
-Apache-2.0. The rename and the licence are the only changes: behaviour, the HTTP API, the configuration keys and
-the workflow document format are those of 1.1.1.
+## 1.0.0 - Unreleased
 
-### Changed
+The first release of **Prism Workflow**: Prism Flowline 1.1.1 under a name that says what it offers, and under
+Apache-2.0 in place of MIT. The name and the licence are the only changes. Behaviour, the HTTP API, the
+configuration keys and the workflow document format are those of Prism Flowline 1.1.1.
 
-- **Licence.** Prism Workflow is now licensed under Apache-2.0, the licence the other Prism suite products use.
-  Releases up to 1.1.x, published as Prism Flowline, stay under MIT; 2.0.0 and every later release are
-  Apache-2.0. The `PackageLicenseExpression` of every package and the `LICENSE` file shipped in each package
-  change with it.
+### Changed from Prism Flowline 1.1.1
 
-### Changed (breaking)
+- **Licence.** Prism Workflow is licensed under Apache-2.0, the licence the other Prism suite products use.
+  Prism Flowline's releases stay under MIT. The `PackageLicenseExpression` of every package and the `LICENSE`
+  file shipped in each package change with it.
 
-- **Package IDs.** `OssBrewers.Prism.Flowline` is now `OssBrewers.Prism.Workflows`, and each adapter follows:
+### Changed from Prism Flowline 1.1.1 (breaking)
+
+- **Package IDs.** `OssBrewers.Prism.Flowline` is now `PrismAI.Workflow`, and each adapter follows:
   `.Testing`, `.Stores.SqlServer`, `.Cache.Redis` and `.Messaging.RabbitMQ`. The `OssBrewers.Prism.Flowline.*`
   packages are deprecated at 1.1.1 and get no further releases.
 - **Namespaces and assemblies.** `Prism.Flowline.*` is now `Prism.Workflows.*`. The plural keeps the namespace
@@ -36,10 +38,10 @@ the workflow document format are those of 1.1.1.
   `https://prism.workflows/schema/prism-workflow-dsl-1.0.json`, and the named `HttpClient` of the API-call node
   is `prism.workflows.apicall`. Register handlers or policies for that client under its new name.
 
-### Migrating from 1.x
+### Moving from Prism Flowline
 
-1. Replace each `OssBrewers.Prism.Flowline*` package reference with the matching `OssBrewers.Prism.Workflows*`
-   one at 2.0.0.
+1. Replace each `OssBrewers.Prism.Flowline*` package reference with the matching `PrismAI.Workflow*`
+   one at 1.0.0.
 2. Replace `Prism.Flowline` with `Prism.Workflows` in `using` directives and fully qualified names.
 3. Rename the telemetry source in `AddSource` and `AddMeter`, and in dashboards, from `Prism.Flowline` to
    `Prism.Workflows`.
@@ -47,7 +49,11 @@ the workflow document format are those of 1.1.1.
 
 Stored data needs no migration: no table, column or key carries the old name.
 
-## 1.1.1 - Unreleased
+## Prism Flowline
+
+Published as `OssBrewers.Prism.Flowline.*` under MIT.
+
+## Prism Flowline 1.1.1 - Unreleased
 
 Fixes found by CI after 1.1.0 was published, and the infrastructure adapters as packages. No API changes.
 
@@ -73,7 +79,7 @@ Fixes found by CI after 1.1.0 was published, and the infrastructure adapters as 
   and now checks the instance as it was handed to the runner. The approval-expiry tests swept inside their
   one-millisecond window on a warm host and found nothing due; they now sweep once the window has passed.
 
-## 1.1.0 - 2026-12-13
+## Prism Flowline 1.1.0 - 2026-12-13
 
 Everything an embedding host needs to run Flowline beneath it as its durable workflow host. All changes are
 additive: a 1.0.0 host keeps working unchanged.
@@ -117,7 +123,7 @@ additive: a 1.0.0 host keeps working unchanged.
 - **Streaming runs were not always disposed.** A streaming run is now disposed whether it completed, parked or
   stopped.
 
-## 1.0.0 - 2026-11-25
+## Prism Flowline 1.0.0 - 2026-11-25
 
 First release on nuget.org, as `OssBrewers.Prism.Flowline`, on .NET 10 and Microsoft Agent Framework 1.28.0.
 

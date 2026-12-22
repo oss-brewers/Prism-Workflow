@@ -5,10 +5,10 @@ SQL Server stores for [Prism.Workflows](https://github.com/oss-brewers/Prism-Wor
 `Prism.Workflows` ships in-memory stores so that it runs on its own. This package replaces them with
 durable ones: instances, events, logs, approvals, request-port requests, gate policies, audit, blobs and
 workflow checkpoints. The stores pass the same contract suite as the in-memory ones
-(`OssBrewers.Prism.Workflows.Testing`), so the runtime cannot tell them apart.
+(`PrismAI.Workflow.Testing`), so the runtime cannot tell them apart.
 
 ```bash
-dotnet add package OssBrewers.Prism.Workflows.Stores.SqlServer
+dotnet add package PrismAI.Workflow.Stores.SqlServer
 ```
 
 ## Use

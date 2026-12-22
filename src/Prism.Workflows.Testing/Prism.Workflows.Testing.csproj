@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RootNamespace>Prism.Workflows.Testing</RootNamespace>
     <AssemblyName>Prism.Workflows.Testing</AssemblyName>
@@ -6,14 +6,14 @@
 
   <PropertyGroup Label="Package">
     <IsPackable>true</IsPackable>
-    <PackageId>OssBrewers.Prism.Workflows.Testing</PackageId>
-    <Version>2.0.0</Version>
-    <Title>Prism Workflow - store contract for provider authors</Title>
+    <PackageId>PrismAI.Workflow.Testing</PackageId>
+    <Version>1.0.0</Version>
+    <Title>Prism AI Workflow - store contract for provider authors</Title>
     <Authors>OSS Brewers</Authors>
     <Company>oss-brewers</Company>
-    <Product>Prism Workflow</Product>
+    <Product>Prism AI Workflow</Product>
     <Description>
-      The rules every Prism.Workflows store must keep, written once and runnable against any
+      The rules every Prism AI Workflow store must keep, written once and runnable against any
       implementation: instances, events, logs, approvals, request-port requests, gate policies, audit, audit records,
       blobs, domain-event subscriptions, checkpoints and the cache. Each contract is a plain class whose
       cases are ordinary methods, so a provider's test project runs them under whichever test

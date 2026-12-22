@@ -6,17 +6,17 @@
 
   <PropertyGroup Label="Package">
     <IsPackable>true</IsPackable>
-    <PackageId>OssBrewers.Prism.Workflows.Stores.SqlServer</PackageId>
-    <Version>2.0.0</Version>
-    <Title>Prism Workflow - SQL Server stores</Title>
+    <PackageId>PrismAI.Workflow.Stores.SqlServer</PackageId>
+    <Version>1.0.0</Version>
+    <Title>Prism AI Workflow - SQL Server stores</Title>
     <Authors>OSS Brewers</Authors>
     <Company>oss-brewers</Company>
-    <Product>Prism Workflow</Product>
+    <Product>Prism AI Workflow</Product>
     <Description>
-      SQL Server implementations of the Prism.Workflows store contracts over EF Core: instances, events,
+      SQL Server implementations of the Prism AI Workflow store contracts over EF Core: instances, events,
       logs, approvals, request-port requests, gate policies, audit, blobs and checkpoints. One call,
       AddSqlServerStores, displaces the framework's in-memory defaults. The stores pass the same contract
-      suite as the in-memory ones (OssBrewers.Prism.Workflows.Testing).
+      suite as the in-memory ones (PrismAI.Workflow.Testing).
     </Description>
     <PackageTags>workflow;agent-framework;durable;storage;sqlserver;efcore;checkpoints;dotnet</PackageTags>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>

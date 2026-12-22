@@ -61,7 +61,7 @@ This page is the repository-level technical wiki. It documents the implementatio
 | Infrastructure adapters | `src/Prism.Workflows.Stores.SqlServer`, `src/Prism.Workflows.Cache.Redis` and `src/Prism.Workflows.Messaging.RabbitMQ`. Each implements the framework's contracts over one technology and depends on nothing but the framework and its own client |
 | Store contract | `src/Prism.Workflows.Testing`: one runnable contract per store interface, with no test-framework dependency, so any provider can prove its stores |
 | Service host | `src/Prism.Workflows.Service` — control-plane UI, the SQLite audit-record store, and startup wiring that selects the adapters |
-| Packages | `OssBrewers.Prism.Workflows` and `OssBrewers.Prism.Workflows.Testing` on nuget.org |
+| Packages | `PrismAI.Workflow` and `PrismAI.Workflow.Testing` on nuget.org |
 | Container | Multi-stage .NET 10 image listening on port 8080 |
 | Image publishing | GitHub Actions publishes `ghcr.io/oss-brewers/prism-workflow` |
 
@@ -159,8 +159,8 @@ The default in-memory stores are suitable for development and tests. They do not
 
 | Project | Responsibility |
 | --- | --- |
-| `src/Prism.Workflows` | Headless framework: workflow contracts, runtime, dispatch, executors, middleware, in-memory store defaults, the DSL, and the HTTP API endpoints. Packaged as `OssBrewers.Prism.Workflows` |
-| `src/Prism.Workflows.Testing` | The store contracts, one per store interface, runnable under any test framework. Packaged as `OssBrewers.Prism.Workflows.Testing` |
+| `src/Prism.Workflows` | Headless framework: workflow contracts, runtime, dispatch, executors, middleware, in-memory store defaults, the DSL, and the HTTP API endpoints. Packaged as `PrismAI.Workflow` |
+| `src/Prism.Workflows.Testing` | The store contracts, one per store interface, runnable under any test framework. Packaged as `PrismAI.Workflow.Testing` |
 | `src/Prism.Workflows.Stores.SqlServer` | SQL Server stores over EF Core: instances, events, logs, approvals, gate policies, audit, blobs and checkpoints |
 | `src/Prism.Workflows.Cache.Redis` | Redis cache adapter: cache store, SSE backplane, cross-replica notifications |
 | `src/Prism.Workflows.Messaging.RabbitMQ` | RabbitMQ messaging adapter: domain-event broker and control channel |
@@ -236,7 +236,7 @@ dependencies.
 That last carve-out is what lets a workflow ship inside the host assembly without the rule reading
 as "the shell may grow behaviour of its own".
 
-Workflow authors should normally reference the `OssBrewers.Prism.Workflows` package and its `Prism.Workflows.Abstractions` namespace,
+Workflow authors should normally reference the `PrismAI.Workflow` package and its `Prism.Workflows.Abstractions` namespace,
 then register their definitions in the application host.
 
 ## Getting started
@@ -2225,11 +2225,11 @@ The options distinguish instance, checkpoint, event, and audit retention. With i
 
 ## NuGet package
 
-The framework library ships as `OssBrewers.Prism.Workflows` on nuget.org, and the store-contract kit as `OssBrewers.Prism.Workflows.Testing` beside it. The package ids carry the organisation prefix because nuget.org reserves the `Prism.` prefix for the Prism Library's owners. The assemblies and namespaces are `Prism.Workflows` and `Prism.Workflows.Testing`. Neither needs a feed or a credential to restore. The deployable host (`Prism.Workflows.Service`) and the infrastructure adapters are deliberately not packaged. The host is a reference implementation of how to wire concrete infrastructure and host the control-plane UI.
+The framework library ships as `PrismAI.Workflow` on nuget.org, and the store-contract kit as `PrismAI.Workflow.Testing` beside it. The package ids carry the organisation prefix because nuget.org reserves the `Prism.` prefix for the Prism Library's owners. The assemblies and namespaces are `Prism.Workflows` and `Prism.Workflows.Testing`. Neither needs a feed or a credential to restore. The deployable host (`Prism.Workflows.Service`) and the infrastructure adapters are deliberately not packaged. The host is a reference implementation of how to wire concrete infrastructure and host the control-plane UI.
 
 ```bash
-dotnet add package OssBrewers.Prism.Workflows
-dotnet add package OssBrewers.Prism.Workflows.Testing   # in a storage provider's test project
+dotnet add package PrismAI.Workflow
+dotnet add package PrismAI.Workflow.Testing   # in a storage provider's test project
 ```
 
 Packaging is declared in each project file. The root `Directory.Build.props` sets `IsPackable=false`, so a solution-level `dotnet pack` emits only the two packages that opt back in. Each package embeds its own README and the Apache-2.0 licence, ships XML documentation, and produces a `.snupkg` symbol package alongside.
@@ -2364,7 +2364,7 @@ Implement `IWorkflowDefinitionSource` and register it with `AddWorkflowSource` w
 
 ### Custom persistence
 
-Implement the store interfaces used by `AddWorkflowHost`, including instance, event, log, approval, request-port request, gate policy, audit, audit record, blob, and checkpoint contracts. `Prism.Workflows.Stores.SqlServer` is a complete worked example. Then prove the implementation against `OssBrewers.Prism.Workflows.Testing`, which states each of the invariants below, and more, as runnable cases (see [Proving a store](#proving-a-store)). In summary:
+Implement the store interfaces used by `AddWorkflowHost`, including instance, event, log, approval, request-port request, gate policy, audit, audit record, blob, and checkpoint contracts. `Prism.Workflows.Stores.SqlServer` is a complete worked example. Then prove the implementation against `PrismAI.Workflow.Testing`, which states each of the invariants below, and more, as runnable cases (see [Proving a store](#proving-a-store)). In summary:
 
 - Instance updates use optimistic concurrency.
 - Terminal state is not overwritten by a losing writer.

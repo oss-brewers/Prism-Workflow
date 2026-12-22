@@ -1,10 +1,8 @@
-
 # <img src="assets/icon.png" alt="" width="40" height="40" align="top"/> Prism Workflow
-=======
 
 [![CI](https://github.com/oss-brewers/Prism-Workflow/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/oss-brewers/Prism-Workflow/actions/workflows/ci.yml)
 [![Container](https://github.com/oss-brewers/Prism-Workflow/actions/workflows/container.yml/badge.svg?branch=master)](https://github.com/oss-brewers/Prism-Workflow/actions/workflows/container.yml)
-[![NuGet](https://img.shields.io/nuget/vpre/OssBrewers.Prism.Workflows?logo=nuget&label=nuget)](https://www.nuget.org/packages/OssBrewers.Prism.Workflows)
+[![NuGet](https://img.shields.io/nuget/vpre/PrismAI.Workflow?logo=nuget&label=nuget)](https://www.nuget.org/packages/PrismAI.Workflow)
 [![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/download/dotnet/10.0)
 [![Agent Framework 1.28.0](https://img.shields.io/badge/Agent%20Framework-1.28.0-0078D4)](https://www.nuget.org/packages/Microsoft.Agents.AI.Workflows/1.28.0)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
@@ -17,24 +15,24 @@ The solution is split in two. `Prism.Workflows` is the reusable, headless framew
 
 ## Install
 
-`OssBrewers.Prism.Workflows`, the framework library, is published to nuget.org. Its assemblies and namespaces are `Prism.Workflows`. No feed configuration and no credential are needed:
+`PrismAI.Workflow`, the framework library, is published to nuget.org. Its assemblies and namespaces are `Prism.Workflows`. No feed configuration and no credential are needed:
 
 ```bash
-dotnet add package OssBrewers.Prism.Workflows
+dotnet add package PrismAI.Workflow
 ```
 
 A storage provider's own tests can use the store contracts, published alongside:
 
 ```bash
-dotnet add package OssBrewers.Prism.Workflows.Testing
+dotnet add package PrismAI.Workflow.Testing
 ```
 
 The infrastructure adapters are published too, one package each, so a host can swap the in-memory defaults for durable, shared infrastructure without building them itself:
 
 ```bash
-dotnet add package OssBrewers.Prism.Workflows.Stores.SqlServer    # SQL Server stores over EF Core
-dotnet add package OssBrewers.Prism.Workflows.Cache.Redis         # cache, SSE backplane, control channel
-dotnet add package OssBrewers.Prism.Workflows.Messaging.RabbitMQ  # topic-exchange event broker
+dotnet add package PrismAI.Workflow.Stores.SqlServer    # SQL Server stores over EF Core
+dotnet add package PrismAI.Workflow.Cache.Redis         # cache, SSE backplane, control channel
+dotnet add package PrismAI.Workflow.Messaging.RabbitMQ  # topic-exchange event broker
 ```
 
 All five packages share one version. `Prism.Workflows.Service`, the reference host, is not published.
@@ -189,7 +187,7 @@ ExecutorBinding agent   = context.RawNode(myAgent.BindAsExecutor());
 - **Interactive starts and roles.** `StartInstanceRequest.ClaimImmediately` claims a new instance on
   the replica that accepted it; `AddBackgroundServices(select)` runs only the background services a
   process's role needs.
-- **Your own stores.** `OssBrewers.Prism.Workflows.Testing` proves them against the same contracts the
+- **Your own stores.** `PrismAI.Workflow.Testing` proves them against the same contracts the
   in-memory and SQL Server stores pass.
 
 The wiki chapter [Embedding Prism Workflow](docs/wiki.md#embedding-prism-workflow) has the contract and its limits.

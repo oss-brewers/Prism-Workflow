@@ -69,7 +69,7 @@ jobs:
             VERSION=$(grep -oPm1 '(?<=<Version>)[^<]+' src/Prism.Workflows/Prism.Workflows.csproj)
           fi
           echo "value=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Publishing the OssBrewers.Prism.Workflows packages ${VERSION}"
+          echo "Publishing the PrismAI.Workflow packages ${VERSION}"
 
       - name: Restore
         run: dotnet restore

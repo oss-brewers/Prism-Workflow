@@ -11,7 +11,7 @@ Nothing in Redis is a system of record. The durable event store stays the source
 stream or evicting a key loses nothing a reader cannot recover.
 
 ```bash
-dotnet add package OssBrewers.Prism.Workflows.Cache.Redis
+dotnet add package PrismAI.Workflow.Cache.Redis
 ```
 
 ## Use
@@ -32,4 +32,4 @@ builder.Services.AddRedisCache(
 The adapter registers one `IConnectionMultiplexer` unless the host has registered its own. A single
 replica works without this package; it is what several replicas need.
 
-Messaging is a separate choice: see `OssBrewers.Prism.Workflows.Messaging.RabbitMQ`.
+Messaging is a separate choice: see `PrismAI.Workflow.Messaging.RabbitMQ`.

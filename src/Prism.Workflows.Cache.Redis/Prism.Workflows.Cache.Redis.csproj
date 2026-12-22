@@ -1,4 +1,4 @@
-<Project Sdk="Microsoft.NET.Sdk">
+﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RootNamespace>Prism.Workflows.Cache.Redis</RootNamespace>
     <AssemblyName>Prism.Workflows.Cache.Redis</AssemblyName>
@@ -6,14 +6,14 @@
 
   <PropertyGroup Label="Package">
     <IsPackable>true</IsPackable>
-    <PackageId>OssBrewers.Prism.Workflows.Cache.Redis</PackageId>
-    <Version>2.0.0</Version>
-    <Title>Prism Workflow - Redis cache adapter</Title>
+    <PackageId>PrismAI.Workflow.Cache.Redis</PackageId>
+    <Version>1.0.0</Version>
+    <Title>Prism AI Workflow - Redis cache adapter</Title>
     <Authors>OSS Brewers</Authors>
     <Company>oss-brewers</Company>
-    <Product>Prism Workflow</Product>
+    <Product>Prism AI Workflow</Product>
     <Description>
-      Redis adapter for Prism.Workflows: the general cache, the Redis Streams event bus and SSE backplane, the
+      Redis adapter for Prism AI Workflow: the general cache, the Redis Streams event bus and SSE backplane, the
       workflow event broker and the cross-replica control channel. One call, AddRedisCache, replaces the
       framework's in-memory cache adapter, so an event stream can be read from any replica.
     </Description>

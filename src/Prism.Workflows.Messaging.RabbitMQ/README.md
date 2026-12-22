@@ -11,7 +11,7 @@ path, so registering the adapter widens what a publisher may do without changing
 publisher does.
 
 ```bash
-dotnet add package OssBrewers.Prism.Workflows.Messaging.RabbitMQ
+dotnet add package PrismAI.Workflow.Messaging.RabbitMQ
 ```
 
 ## Use
@@ -29,4 +29,4 @@ builder.Services.AddRabbitMqMessaging("amqp://guest:guest@localhost:5672");
 The adapter connects when it is first resolved, and a broker it cannot reach fails there instead of
 leaving workflows that never trigger. A single service works without this package.
 
-Caching is a separate choice: see `OssBrewers.Prism.Workflows.Cache.Redis`.
+Caching is a separate choice: see `PrismAI.Workflow.Cache.Redis`.
