@@ -8,7 +8,7 @@ approval gates, and event streaming.
 The package is headless — it serves the HTTP API and nothing else. It takes no dependency on Razor,
 MVC, Entity Framework, or Redis, so referencing it does not impose a UI or a storage choice.
 
-## Install
+## Install 
 
 ```bash
 dotnet add package PrismAI.Workflow

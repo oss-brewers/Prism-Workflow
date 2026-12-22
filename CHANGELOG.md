@@ -18,7 +18,7 @@ configuration keys and the workflow document format are those of Prism Flowline 
 
 ### Changed from Prism Flowline 1.1.1
 
-- **Licence.** Prism Workflow is licensed under Apache-2.0, the licence the other Prism suite products use.
+- **Licence.** Prism Workflow is licensed under Apache-2.0, the licence the other Prism AI suite products use.
   Prism Flowline's releases stay under MIT. The `PackageLicenseExpression` of every package and the `LICENSE`
   file shipped in each package change with it.
 

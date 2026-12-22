@@ -1,19 +1,28 @@
 <Solution>
+  <Folder Name="/misc/">
+    <File Path=".dockerignore" />
+    <File Path=".gitignore" />
+    <File Path="Dockerfile" />
+    <File Path="GitVersion.yml" />
+    <File Path="LICENSE" />
+    <File Path="nuget.config" />
+    <File Path="README.md" />
+  </Folder>
   <Folder Name="/src/">
-    <Project Path="src/Prism.Workflows/Prism.Workflows.csproj" />
-    <Project Path="src/Prism.Workflows.Testing/Prism.Workflows.Testing.csproj" />
     <Project Path="src/Prism.Workflows.Cache.Redis/Prism.Workflows.Cache.Redis.csproj" />
     <Project Path="src/Prism.Workflows.Messaging.RabbitMQ/Prism.Workflows.Messaging.RabbitMQ.csproj" />
-    <Project Path="src/Prism.Workflows.Stores.SqlServer/Prism.Workflows.Stores.SqlServer.csproj" />
     <Project Path="src/Prism.Workflows.Service/Prism.Workflows.Service.csproj" />
+    <Project Path="src/Prism.Workflows.Stores.SqlServer/Prism.Workflows.Stores.SqlServer.csproj" />
+    <Project Path="src/Prism.Workflows.Testing/Prism.Workflows.Testing.csproj" />
+    <Project Path="src/Prism.Workflows/Prism.Workflows.csproj" />
   </Folder>
   <Folder Name="/tests/">
-    <Project Path="tests/Prism.Workflows.IntegrationTests/Prism.Workflows.IntegrationTests.csproj" />
-    <Project Path="tests/Prism.Workflows.UnitTests/Prism.Workflows.UnitTests.csproj" />
-    <Project Path="tests/Prism.Workflows.DslTests/Prism.Workflows.DslTests.csproj" />
-    <Project Path="tests/Prism.Workflows.ChaosTests/Prism.Workflows.ChaosTests.csproj" />
     <Project Path="tests/Prism.Workflows.BrokerTests/Prism.Workflows.BrokerTests.csproj" />
-    <Project Path="tests/Prism.Workflows.StoreTests/Prism.Workflows.StoreTests.csproj" />
+    <Project Path="tests/Prism.Workflows.ChaosTests/Prism.Workflows.ChaosTests.csproj" />
+    <Project Path="tests/Prism.Workflows.DslTests/Prism.Workflows.DslTests.csproj" />
+    <Project Path="tests/Prism.Workflows.IntegrationTests/Prism.Workflows.IntegrationTests.csproj" />
     <Project Path="tests/Prism.Workflows.LoadTests/Prism.Workflows.LoadTests.csproj" />
+    <Project Path="tests/Prism.Workflows.StoreTests/Prism.Workflows.StoreTests.csproj" />
+    <Project Path="tests/Prism.Workflows.UnitTests/Prism.Workflows.UnitTests.csproj" />
   </Folder>
 </Solution>
