@@ -1,6 +1,6 @@
-# Prism.Workflows.Messaging.RabbitMQ
+# Prism AI Workflow - RabbitMQ messaging adapter
 
-The RabbitMQ messaging adapter for [Prism.Workflows](https://github.com/oss-brewers/Prism-Workflow).
+The RabbitMQ messaging adapter for [Prism AI Workflow](https://github.com/oss-brewers/Prism-Workflow).
 
 One call replaces the framework's in-process messaging adapter with a RabbitMQ topic exchange, for
 domain events and control signals. Workflows in separate services can then publish and subscribe to each

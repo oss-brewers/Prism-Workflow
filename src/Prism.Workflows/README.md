@@ -1,4 +1,4 @@
-# Prism.Workflows
+# Prism AI Workflow
 
 A headless, durable workflow host built on [Microsoft Agent Framework](https://github.com/microsoft/agent-framework)
 workflows. Register workflow definitions, start instances over HTTP, and let the host own the

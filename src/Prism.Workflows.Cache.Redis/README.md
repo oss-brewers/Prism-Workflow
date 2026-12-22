@@ -1,6 +1,6 @@
-# Prism.Workflows.Cache.Redis
+# Prism AI Workflow - Redis cache adapter
 
-The Redis cache adapter for [Prism.Workflows](https://github.com/oss-brewers/Prism-Workflow).
+The Redis cache adapter for [Prism AI Workflow](https://github.com/oss-brewers/Prism-Workflow).
 
 One call replaces the framework's in-memory cache adapter with Redis, and every cache-shaped capability
 moves with it: the general cache, the Redis Streams event bus that backs server-sent events, the workflow

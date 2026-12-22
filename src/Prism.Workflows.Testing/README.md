@@ -1,6 +1,6 @@
-# Prism.Workflows.Testing
+# Prism AI Workflow - store contract for provider authors
 
-The rules every [Prism.Workflows](https://github.com/oss-brewers/Prism-Workflow) store must keep,
+The rules every [Prism AI Workflow](https://github.com/oss-brewers/Prism-Workflow) store must keep,
 written once and runnable against any implementation.
 
 The store interfaces state their semantics in remarks — optimistic transitions, terminal states

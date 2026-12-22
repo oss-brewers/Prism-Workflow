@@ -1,4 +1,4 @@
-# <img src="assets/icon.png" alt="" width="40" height="40" align="top"/> Prism Workflow
+# <img src="assets/icon.png" alt="" width="40" height="40" align="top"/> Prism AI Workflow
 
 [![CI](https://github.com/oss-brewers/Prism-Workflow/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/oss-brewers/Prism-Workflow/actions/workflows/ci.yml)
 [![Container](https://github.com/oss-brewers/Prism-Workflow/actions/workflows/container.yml/badge.svg?branch=master)](https://github.com/oss-brewers/Prism-Workflow/actions/workflows/container.yml)
@@ -7,7 +7,7 @@
 [![Agent Framework 1.28.0](https://img.shields.io/badge/Agent%20Framework-1.28.0-0078D4)](https://www.nuget.org/packages/Microsoft.Agents.AI.Workflows/1.28.0)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-Prism Workflow is a .NET workflow runtime and HTTP host for durable, observable workflow instances. It provides workflow version resolution, bounded concurrency, retries, checkpoints, approvals, event history, server-sent events, a topic event broker for event-driven pipelines, cancellation, reruns, and redacted audit/logging surfaces.
+Prism AI Workflow is a .NET workflow runtime and HTTP host for durable, observable workflow instances. It provides workflow version resolution, bounded concurrency, retries, checkpoints, approvals, event history, server-sent events, a topic event broker for event-driven pipelines, cancellation, reruns, and redacted audit/logging surfaces.
 
 The runtime is built on Microsoft Agent Framework workflows. Stores are exposed through interfaces so the in-memory implementation can be replaced by durable persistence without changing workflow definitions.
 
@@ -156,7 +156,7 @@ app.Run();
 ### Embedding it beneath your own platform
 
 A platform that keeps workflows in its own database, compiles them from a canvas, and owns its
-tenants can embed Prism Workflow as the engine. Prism Workflow still owns the run, but the platform decides which
+tenants can embed Prism AI Workflow as the engine. Prism AI Workflow still owns the run, but the platform decides which
 workflows exist and who may use them.
 
 ```csharp
