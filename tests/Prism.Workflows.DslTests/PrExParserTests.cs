@@ -52,12 +52,14 @@ public class PrExParserTests
     }
 
     [Theory]
-    [InlineData("1", 1)]
-    [InlineData("42", 42)]
-    [InlineData("3.5", 3.5)]
-    [InlineData("0.1", 0.1)]
-    public void Number_literals_parse(string expression, decimal expected)
-        => ((PrExLiteral)Parse(expression)).Value.AsNumber.Should().Be(expected);
+    [InlineData("1", "1")]
+    [InlineData("42", "42")]
+    [InlineData("3.5", "3.5")]
+    [InlineData("0.1", "0.1")]
+    public void Number_literals_parse(string expression, string expected)
+        // The expectation is text, not a double: from .NET 11 a double converts to decimal exactly, so
+        // 0.1 arrives as 0.1000000000000000055511151231 rather than the 0.1 the parser rightly returns.
+        => ((PrExLiteral)Parse(expression)).Value.AsNumber.Should().Be(decimal.Parse(expected, System.Globalization.CultureInfo.InvariantCulture));
 
     [Theory]
     [InlineData("'settled'", "settled")]

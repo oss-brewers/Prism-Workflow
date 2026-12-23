@@ -177,8 +177,44 @@ public sealed class WorkflowBuildContext
         return AttachNode(adapter, gate, executor.GetType().Name, adapter.InputTypeName, adapter.OutputTypeName);
     }
 
+    /// <summary>
+    /// Attaches a host executor that must never be gated: it runs inside the middleware pipeline as a
+    /// <see cref="Node(IHostExecutor, Action{ApprovalGateBuilder}?)"/> does, but a tenant's gate policy
+    /// for it is refused when written and ignored at run time.
+    /// </summary>
+    /// <remarks>
+    /// For a node whose pausing would break the workflow — an agent's turn loop, a node that must answer
+    /// within a deadline. Such a node can still ask for approval of something it decides itself, through
+    /// <c>RequestApprovalAsync</c>.
+    /// </remarks>
+    public ExecutorBinding UngatedNode(IHostExecutor executor)
+    {
+        ArgumentNullException.ThrowIfNull(executor);
+        return AttachNode(executor, null, executor.GetType().Name, executor.InputType.Name, executor.OutputType.Name, ungated: true);
+    }
+
+    /// <inheritdoc cref="UngatedNode(IHostExecutor)"/>
+    /// <remarks>Present so a host executor passed as itself binds here rather than to the <see cref="Executor"/> overload.</remarks>
+    public ExecutorBinding UngatedNode<TExecutor>(TExecutor executor)
+        where TExecutor : IHostExecutor
+        => UngatedNode((IHostExecutor)executor);
+
+    /// <inheritdoc cref="UngatedNode(IHostExecutor)"/>
+    public ExecutorBinding UngatedNode(Executor executor)
+    {
+        ArgumentNullException.ThrowIfNull(executor);
+        if (executor is IHostExecutor host)
+        {
+            return UngatedNode(host);
+        }
+
+        var adapter = new Core.FrameworkExecutorAdapter(executor);
+        return AttachNode(adapter, null, executor.GetType().Name, adapter.InputTypeName, adapter.OutputTypeName, ungated: true);
+    }
+
     private ExecutorBinding AttachNode(
-        IHostExecutor executor, Action<ApprovalGateBuilder>? gate, string executorType, string? inputType, string? outputType)
+        IHostExecutor executor, Action<ApprovalGateBuilder>? gate, string executorType, string? inputType, string? outputType,
+        bool ungated = false)
     {
         ApprovalGate configured = ApprovalGate.Autonomous;
         if (gate is not null)
@@ -188,8 +224,13 @@ public sealed class WorkflowBuildContext
             configured = builder.Build();
         }
 
+        if (ungated)
+        {
+            configured = ApprovalGate.Autonomous with { Ungated = true };
+        }
+
         _gates[executor.Id] = configured;
-        Record(new WorkflowNodeDescriptor(executor.Id, executorType, inputType, outputType, configured, Configurable: true));
+        Record(new WorkflowNodeDescriptor(executor.Id, executorType, inputType, outputType, configured, Configurable: !ungated));
 
         return _attach(executor, configured);
     }

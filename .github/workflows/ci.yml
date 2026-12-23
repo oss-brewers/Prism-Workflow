@@ -24,7 +24,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
       - name: Install GitVersion
         uses: gittools/actions/gitversion/setup@v0.9.15
@@ -41,6 +41,13 @@ jobs:
         run: |
           echo "NuGetVersion: ${{ steps.gitversion.outputs.NuGetVersionV2 }}"
           echo "PreReleaseTag: ${{ steps.gitversion.outputs.PreReleaseTag }}"
+
+      # Prism Gateway's packages, until they are published: packed from ../Prism-Gateway, which
+      # this job needs beside this folder (the suite repository's layout).
+      - name: Prism Gateway packages
+        shell: pwsh
+        run: ./build/gateway-feed.ps1
+        working-directory: '${{ env.working-directory }}'
 
       - name: Restore
         run: dotnet restore

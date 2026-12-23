@@ -41,6 +41,10 @@ public sealed class WorkflowInvocationContext
     public required string WorkflowName { get; init; }
     public required string WorkflowVersion { get; init; }
     public int Attempt { get; init; }
+
+    /// <summary>The run this instance belongs to: its correlation id, or its own id when it has none.</summary>
+    public string? RunId { get; init; }
+
     public object? Context { get; init; }
     public object? Result { get; set; }
     public Exception? Exception { get; set; }
@@ -94,4 +98,7 @@ public static class MiddlewareContextKeys
     public const string OutboundCall = "outbound.call";
     public const string LlmUsage = "llm.usage";
     public const string PromptVersion = "llm.prompt_version";
+
+    /// <summary>The <see cref="ApprovalOutcome"/> of the delivery, when a gate's decision applies to it.</summary>
+    public const string ApprovalOutcome = "approval.outcome";
 }

@@ -35,6 +35,10 @@ public abstract record DslNode
     public JsonNode? InputSchema { get; init; }
     public JsonNode? OutputSchema { get; init; }
     public DslGate? Gate { get; init; }
+
+    /// <summary>The node never takes a gate; a tenant's policy for it is refused.</summary>
+    public bool Ungated { get; init; }
+
     public DslNotify? Notify { get; init; }
 
     /// <summary>JSON Pointer this node was read from, e.g. <c>/nodes/3</c>.</summary>

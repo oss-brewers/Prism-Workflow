@@ -56,7 +56,13 @@ public enum GateOutcomeKind
     Pause,
 
     /// <summary>A decision exists and rejected this invocation.</summary>
-    Rejected
+    Rejected,
+
+    /// <summary>
+    /// A decision exists and rejected this invocation, and the gate hands the rejection to the node:
+    /// the node runs with <see cref="GateOutcome.Outcome"/>, and the instance continues.
+    /// </summary>
+    ProceedRejected
 }
 
 public sealed record GateOutcome(
@@ -64,7 +70,8 @@ public sealed record GateOutcome(
     ApprovalGate? Gate = null,
     object? ModifiedInput = null,
     string? ApprovalId = null,
-    string? Comment = null)
+    string? Comment = null,
+    ApprovalOutcome? Outcome = null)
 {
     public static GateOutcome Proceed { get; } = new(GateOutcomeKind.Proceed);
 }
@@ -80,6 +87,73 @@ public interface IApprovalCoordinator
     /// <summary>Persists an approval request for a tripped gate. Called before the instance parks.</summary>
     ValueTask<ApprovalRequest> RaiseAsync(
         string instanceId, string executorId, ApprovalGate gate, object? input, int superstep, CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Persists an approval request with the options a node that raises one itself needs: an idempotency
+    /// key, so that a replayed superstep raises nothing new, and an initiator, where it is not the
+    /// instance's.
+    /// </summary>
+    /// <remarks>
+    /// A default member, so that a coordinator written before it still compiles; that one ignores the
+    /// options.
+    /// </remarks>
+    ValueTask<ApprovalRequest> RaiseAsync(
+        string instanceId, string executorId, ApprovalGate gate, object? input, int superstep,
+        ApprovalRaiseOptions options, CancellationToken cancellationToken)
+        => RaiseAsync(instanceId, executorId, gate, input, superstep, cancellationToken);
+
+    /// <summary>The outcome of a settled approval as a node receives it; null while it is pending or unknown.</summary>
+    /// <remarks>A default member returning null, for a coordinator written before nodes raised approvals themselves.</remarks>
+    ValueTask<ApprovalOutcome?> GetOutcomeAsync(string approvalId, CancellationToken cancellationToken)
+        => ValueTask.FromResult<ApprovalOutcome?>(null);
+}
+
+/// <summary>
+/// The approval outcome of the delivery in progress, when there is one: the approval that let a gated
+/// node run, or the rejection a <see cref="RejectionAction.ReturnToNode"/> gate handed to it.
+/// </summary>
+/// <remarks>
+/// Ambient, because a node's <c>ExecuteCoreAsync</c> takes its own input type and nothing else. A node
+/// whose input type is <see cref="ApprovalOutcome"/>, or <see cref="object"/>, receives a rejection as
+/// its input as well.
+/// </remarks>
+public static class ApprovalContext
+{
+    private static readonly AsyncLocal<ApprovalOutcome?> CurrentValue = new();
+
+    /// <summary>The outcome that applies to the delivery in progress, or null.</summary>
+    public static ApprovalOutcome? Current => CurrentValue.Value;
+
+    internal static IDisposable Begin(ApprovalOutcome? outcome)
+    {
+        ApprovalOutcome? previous = CurrentValue.Value;
+        CurrentValue.Value = outcome;
+        return new Restore(previous);
+    }
+
+    private sealed class Restore(ApprovalOutcome? previous) : IDisposable
+    {
+        public void Dispose() => CurrentValue.Value = previous;
+    }
+}
+
+/// <summary>Options of a raise; see <see cref="IApprovalCoordinator.RaiseAsync(string, string, ApprovalGate, object?, int, ApprovalRaiseOptions, CancellationToken)"/>.</summary>
+public sealed record ApprovalRaiseOptions
+{
+    /// <summary>
+    /// A second raise for the same instance with the same key returns the first approval. A node
+    /// should derive it from what it is asking about, so that a replay of the superstep asks the same.
+    /// </summary>
+    public string? IdempotencyKey { get; init; }
+
+    /// <summary>The principal segregation of duties compares the decider with. Null copies the instance's initiator.</summary>
+    public string? InitiatorId { get; init; }
+
+    /// <summary>
+    /// True when a node raises the approval itself rather than a gate in front of it. Its outcome is
+    /// then returned to the node, rejection included, and the instance never dead-stops on it.
+    /// </summary>
+    public bool RaisedByNode { get; init; }
 }
 
 /// <summary>
@@ -145,6 +219,12 @@ public sealed class HostExecutorRuntime
     /// once, whichever of the two reaches it first.
     /// </remarks>
     public Func<string, int, ValueTask>? AnnounceBeforePark { get; init; }
+
+    /// <summary>
+    /// Asks the run to stop at the next superstep boundary and park, claimable from that superstep's
+    /// checkpoint, as the drain asks of every run at shutdown. Null outside a host.
+    /// </summary>
+    public Action? RequestYield { get; init; }
 
     /// <summary>Ambient superstep, updated by the run loop as the engine advances.</summary>
     public Func<int>? SuperstepAccessor { get; init; }
@@ -217,13 +297,74 @@ public abstract class HostExecutor<TIn, TOut> : Executor<TIn, TOut>, IHostExecut
                     input = outcome.ModifiedInput is { } amended ? BindAmended(amended) : message;
                     break;
 
+                case GateOutcomeKind.ProceedRejected:
+                    // The node takes the rejection as its input when it can accept one; otherwise it
+                    // runs on the message it parked on, with the rejection in ApprovalContext.
+                    if (outcome.Outcome is { } rejection && rejection is TIn asInput)
+                    {
+                        input = asInput;
+                    }
+
+                    break;
+
                 case GateOutcomeKind.Proceed:
                 default:
                     break;
             }
+
+            using (ApprovalContext.Begin(outcome.Outcome))
+            {
+                return await InvokeThroughPipelineAsync(input, context, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         return await InvokeThroughPipelineAsync(input, context, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Asks for an approval from inside the node, for something the node decides on itself — a tool
+    /// call, a payment line — rather than for the node's whole input, which a gate covers.
+    /// </summary>
+    /// <param name="context">The workflow context of the delivery in progress.</param>
+    /// <param name="subject">What the approval is for, stored as its executor id; for example <c>tool:refund</c>. Not this node's own id.</param>
+    /// <param name="gate">Assignees, quorum, expiry and escalation of the approval.</param>
+    /// <param name="view">What an approver is shown, stored as the proposed input. Keep secrets out of it.</param>
+    /// <param name="idempotencyKey">
+    /// Names this request among the instance's approvals. Derive it from what is asked, so that a replay
+    /// of the superstep asks the same and finds the approval it raised before.
+    /// </param>
+    /// <returns>
+    /// The outcome once the approval is settled — approved, rejected or expired, never a dead stop.
+    /// Null while it is pending: the run has been asked to halt, and the node should return without
+    /// sending anything. The instance parks, and when the approval is settled the node is delivered the
+    /// same message again; this call then returns the outcome.
+    /// </returns>
+    protected async ValueTask<ApprovalOutcome?> RequestApprovalAsync(
+        IWorkflowContext context, string subject, ApprovalGate gate, object? view, string idempotencyKey,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentException.ThrowIfNullOrWhiteSpace(subject);
+        ArgumentNullException.ThrowIfNull(gate);
+        ArgumentException.ThrowIfNullOrWhiteSpace(idempotencyKey);
+
+        IApprovalCoordinator approvals = Runtime.Approvals
+            ?? throw new InvalidOperationException(
+                $"Executor '{Id}' asked for an approval, but it is not attached to a host that raises them.");
+
+        ApprovalRequest approval = await approvals.RaiseAsync(
+            Runtime.InstanceId, subject, gate, view, Runtime.CurrentSuperstep,
+            new ApprovalRaiseOptions { IdempotencyKey = idempotencyKey, RaisedByNode = true },
+            cancellationToken).ConfigureAwait(false);
+
+        if (approval.State != ApprovalState.Pending
+            && await approvals.GetOutcomeAsync(approval.ApprovalId, cancellationToken).ConfigureAwait(false) is { } outcome)
+        {
+            return outcome;
+        }
+
+        await context.RequestHaltAsync().ConfigureAwait(false);
+        return null;
     }
 
     /// <summary>
@@ -271,6 +412,7 @@ public abstract class HostExecutor<TIn, TOut> : Executor<TIn, TOut>, IHostExecut
             WorkflowContext = context,
             Services = Runtime.Services
         };
+        invocation.Items[MiddlewareContextKeys.ApprovalOutcome] = ApprovalContext.Current;
 
         long start = Stopwatch.GetTimestamp();
         try

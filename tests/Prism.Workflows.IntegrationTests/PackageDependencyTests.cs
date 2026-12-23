@@ -22,10 +22,14 @@ public class PackageDependencyTests
     private static readonly Dictionary<string, Version> Ceilings = new(StringComparer.OrdinalIgnoreCase)
     {
         // The host's pin; one copy of Workflow, Executor and IWorkflowContext must cross the boundary.
-        ["Microsoft.Agents.AI.Workflows"] = new(1, 28, 0),
+        ["Microsoft.Agents.AI.Workflows"] = new(1, 29, 0),
 
-        // Agent Framework 1.28.0's own minimum, so it adds no constraint of its own.
-        ["Microsoft.Extensions.AI.Abstractions"] = new(10, 11, 0),
+        // 11.1.0, above Agent Framework 1.29.0's own 11.0.1: Prism Gateway 1.0.0-alpha.1 needs it (FL-6),
+        // and Prism-Agents, the other consumer of both, pins the same.
+        ["Microsoft.Extensions.AI.Abstractions"] = new(11, 1, 0),
+
+        // The model node's client (FL-6): the gateway's abstractions only, never its engine or a provider.
+        ["PrismAI.Gateway.Abstractions"] = new(1, 0, 0),
 
         // The DSL's schema validation.
         ["JsonSchema.Net"] = new(7, 3, 4),
@@ -43,7 +47,7 @@ public class PackageDependencyTests
 
         XElement[] groups = Descendants(nuspec, "dependencies").SelectMany(d => Elements(d, "group")).ToArray();
         groups.Select(g => (string?)g.Attribute("targetFramework"))
-            .Should().Equal(["net10.0"], "the library targets .NET 10 only");
+            .Should().Equal(["net11.0"], "the library targets .NET 11 only");
 
         foreach (XElement dependency in groups.SelectMany(g => Elements(g, "dependency")))
         {
@@ -113,8 +117,9 @@ public class PackageDependencyTests
     }
 
     /// <summary>"1.28.0" or "[1.28.0, )": either way the lower bound is what a host must meet.</summary>
+    /// <summary>The floor of a range, without a prerelease label (<c>1.0.0-alpha.1</c> is read as 1.0.0).</summary>
     private static Version FloorOf(string range)
-        => Version.Parse(range.Trim('[', '(', ' ').Split(',')[0].Trim());
+        => Version.Parse(range.Trim('[', '(', ' ').Split(',')[0].Trim().Split('-')[0]);
 
     private static string RepositoryRoot()
     {

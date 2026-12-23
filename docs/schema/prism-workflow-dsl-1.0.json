@@ -119,6 +119,15 @@
             "assignTo": { "type": "array", "items": { "$ref": "#/$defs/principal" } }
           }
         },
+        "escalationWindow": {
+          "$ref": "#/$defs/duration",
+          "description": "How much longer an escalated approval stays open. Defaults to expiresAfter."
+        },
+        "onRejection": {
+          "enum": ["deadStop", "returnToNode"],
+          "default": "deadStop",
+          "description": "deadStop ends the instance on a rejection. returnToNode runs the node with the rejection, and the instance continues."
+        },
         "allowModification": { "type": "boolean", "default": false },
         "requireSegregationOfDuties": { "type": "boolean", "default": false },
         "locked": {
@@ -148,6 +157,11 @@
         "input": { "$ref": "https://json-schema.org/draft/2020-12/schema" },
         "output": { "$ref": "https://json-schema.org/draft/2020-12/schema" },
         "gate": { "$ref": "#/$defs/gate" },
+        "ungated": {
+          "type": "boolean",
+          "default": false,
+          "description": "The node never takes a gate: a tenant's gate policy for it is refused. It cannot declare a gate of its own."
+        },
         "notify": {
           "description": "Workflow-defined notification emitted after this node succeeds. Name is prefixed 'custom.' by the framework.",
           "type": "object",
@@ -296,6 +310,11 @@
           }
         },
 
+        {
+          "$comment": "A node declared ungated cannot also declare a gate.",
+          "if": { "properties": { "ungated": { "const": true } }, "required": ["ungated"] },
+          "then": { "not": { "required": ["gate"] } }
+        },
         {
           "$comment": "A raw-equivalent node cannot be gated, mirroring RawNode in the compiled API.",
           "if": { "properties": { "kind": { "const": "fan-in" } }, "required": ["kind"] },

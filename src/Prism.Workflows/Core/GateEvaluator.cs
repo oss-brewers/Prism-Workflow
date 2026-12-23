@@ -75,8 +75,10 @@ public sealed class GateEvaluator : IGateEvaluator
         IReadOnlyList<ApprovalRequest> approvals =
             await _approvalStore!.ListForInstanceAsync(instanceId, cancellationToken).ConfigureAwait(false);
 
+        // An approval a node raised itself is the node's business, answered through
+        // RequestApprovalAsync; it never stands for a gate in front of the node.
         ApprovalRequest? latest = approvals
-            .Where(a => a.ExecutorId == executorId)
+            .Where(a => a.ExecutorId == executorId && !a.RaisedByNode)
             .OrderByDescending(a => a.CreatedAt)
             .ThenByDescending(a => a.ApprovalId, StringComparer.Ordinal)
             .FirstOrDefault();
@@ -92,6 +94,7 @@ public sealed class GateEvaluator : IGateEvaluator
             {
                 IReadOnlyList<ApprovalDecision> decisions =
                     await _approvalStore.GetDecisionsAsync(latest.ApprovalId, cancellationToken).ConfigureAwait(false);
+                ApprovalOutcome approved = ApprovalCoordinator.OutcomeOf(latest, decisions);
 
                 ApprovalDecision? modification = decisions
                     .Where(d => d.Outcome == ApprovalOutcomeKind.ApproveWithModification && d.ModifiedInputJson is not null)
@@ -104,23 +107,30 @@ public sealed class GateEvaluator : IGateEvaluator
                     modified = JsonSerializer.Deserialize<JsonElement>(modification.ModifiedInputJson!);
                 }
 
-                return new GateOutcome(GateOutcomeKind.ProceedApproved, ModifiedInput: modified, ApprovalId: latest.ApprovalId);
+                return new GateOutcome(GateOutcomeKind.ProceedApproved, ModifiedInput: modified, ApprovalId: latest.ApprovalId, Outcome: approved);
             }
 
             case ApprovalState.Rejected:
             {
                 IReadOnlyList<ApprovalDecision> decisions =
                     await _approvalStore.GetDecisionsAsync(latest.ApprovalId, cancellationToken).ConfigureAwait(false);
-                string? comment = decisions.LastOrDefault(d => d.Outcome == ApprovalOutcomeKind.Reject)?.Comment;
-                return new GateOutcome(GateOutcomeKind.Rejected, ApprovalId: latest.ApprovalId, Comment: comment);
+                ApprovalOutcome rejected = ApprovalCoordinator.OutcomeOf(latest, decisions);
+                return latest.OnRejection == RejectionAction.ReturnToNode
+                    ? new GateOutcome(GateOutcomeKind.ProceedRejected, ApprovalId: latest.ApprovalId, Comment: rejected.Reason, Outcome: rejected)
+                    : new GateOutcome(GateOutcomeKind.Rejected, ApprovalId: latest.ApprovalId, Comment: rejected.Reason, Outcome: rejected);
             }
 
             case ApprovalState.Expired:
+            {
+                ApprovalOutcome expired = ApprovalCoordinator.OutcomeOf(latest, []);
                 return latest.OnExpiry switch
                 {
-                    ExpiryAction.AutoApprove => new GateOutcome(GateOutcomeKind.ProceedApproved, ApprovalId: latest.ApprovalId),
-                    _ => new GateOutcome(GateOutcomeKind.Rejected, ApprovalId: latest.ApprovalId, Comment: "Approval expired.")
+                    ExpiryAction.AutoApprove => new GateOutcome(GateOutcomeKind.ProceedApproved, ApprovalId: latest.ApprovalId, Outcome: expired),
+                    _ when latest.OnRejection == RejectionAction.ReturnToNode =>
+                        new GateOutcome(GateOutcomeKind.ProceedRejected, ApprovalId: latest.ApprovalId, Comment: "Approval expired.", Outcome: expired),
+                    _ => new GateOutcome(GateOutcomeKind.Rejected, ApprovalId: latest.ApprovalId, Comment: "Approval expired.", Outcome: expired)
                 };
+            }
 
             case ApprovalState.Pending:
                 // Already raised and still undecided: park again without creating a duplicate request.
@@ -139,7 +149,8 @@ public sealed class GateEvaluator : IGateEvaluator
             ? declared
             : ApprovalGate.Autonomous;
 
-        if (_policyStore is null)
+        // A node the definition declared ungated runs autonomously whatever a policy store holds.
+        if (_policyStore is null || definitionGate.Ungated)
         {
             return definitionGate;
         }

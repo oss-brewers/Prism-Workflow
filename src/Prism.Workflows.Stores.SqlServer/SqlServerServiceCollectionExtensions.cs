@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Prism.Workflows.Abstractions;
 using Prism.Workflows.Api;
 using Prism.Workflows.Core;
 using Microsoft.Agents.AI.Workflows.Checkpointing;
@@ -49,8 +50,14 @@ public static class SqlServerServiceCollectionExtensions
         Replace<IExternalRequestStore, SqlServerExternalRequestStore>(services);
         Replace<IGatePolicyStore, SqlServerGatePolicyStore>(services);
         Replace<IAuditStore, SqlServerAuditStore>(services);
+        Replace<IAuditRecordStore, SqlServerAuditRecordStore>(services);
         Replace<IBlobStore, SqlServerBlobStore>(services);
-        Replace<ICheckpointStore<JsonElement>, SqlServerCheckpointStore>(services);
+        services.RemoveAll<SqlServerCheckpointStore>();
+        services.AddSingleton<SqlServerCheckpointStore>();
+        services.RemoveAll<ICheckpointStore<JsonElement>>();
+        services.AddSingleton<ICheckpointStore<JsonElement>>(sp => sp.GetRequiredService<SqlServerCheckpointStore>());
+        services.RemoveAll<ICheckpointMaintenance>();
+        services.AddSingleton<ICheckpointMaintenance>(sp => sp.GetRequiredService<SqlServerCheckpointStore>());
         Replace<ICheckpointDescriber, SqlServerCheckpointDescriber>(services);
 
         if (ensureDatabaseCreated)

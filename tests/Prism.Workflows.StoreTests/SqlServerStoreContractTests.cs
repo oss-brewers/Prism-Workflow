@@ -1,3 +1,4 @@
+using Prism.Workflows.Abstractions;
 using System.Text.Json;
 using Prism.Workflows.Core;
 using Prism.Workflows.Stores.SqlServer;
@@ -11,9 +12,9 @@ namespace Prism.Workflows.StoreTests;
 // Testcontainers SQL Server. Written by following the package README's "Writing your provider's test
 // class" and nothing else, which is the check that a third party could do the same.
 //
-// Not here: the audit-record store (the host's durable one is SQLite, in Prism.Workflows.Service)
-// and the domain-event subscription store (no durable implementation exists yet). Both contracts
-// run against the in-memory stores in Prism.Workflows.UnitTests.
+// Not here: the domain-event subscription store and the cache, which the SQL Server package does not
+// ship. Their contracts run against the in-memory stores in Prism.Workflows.UnitTests, and against the
+// PostgreSQL stores in Prism.Workflows.PostgreSqlTests.
 
 [Collection(SqlServerCollection.Name)]
 public class SqlServerInstanceStoreContractTests(SqlServerFixture database)
@@ -126,6 +127,49 @@ public class SqlServerCheckpointStoreContractTests(SqlServerFixture database)
         ValueTask.FromResult<ICheckpointStore<JsonElement>>(new SqlServerCheckpointStore(database.Contexts)));
 
     public static TheoryData<ContractCaseName> Cases => ContractCaseName.Of<CheckpointStoreContract>();
+
+    [RequiresDockerTheory]
+    [MemberData(nameof(Cases))]
+    public Task Keeps_the_contract(ContractCaseName @case) => _contract.Cases.Named(@case.Value).Run();
+}
+
+[Collection(SqlServerCollection.Name)]
+public class SqlServerErasureContractTests(SqlServerFixture database)
+{
+    // The SQL Server package ships no subscription or cache store; their cases pass with nothing to check.
+    private readonly ErasureStoreContract _contract = new(context =>
+    {
+        var checkpoints = new SqlServerCheckpointStore(database.Contexts);
+        return ValueTask.FromResult(new ContractStores
+        {
+            Instances = new SqlServerInstanceStore(database.Contexts, context.Clock),
+            Events = new SqlServerEventStore(database.Contexts),
+            Logs = new SqlServerLogStore(database.Contexts),
+            Approvals = new SqlServerApprovalStore(database.Contexts),
+            Requests = new SqlServerExternalRequestStore(database.Contexts),
+            GatePolicies = new SqlServerGatePolicyStore(database.Contexts),
+            Audit = new SqlServerAuditStore(database.Contexts),
+            AuditRecords = new SqlServerAuditRecordStore(database.Contexts),
+            Blobs = new SqlServerBlobStore(database.Contexts),
+            Checkpoints = checkpoints,
+            CheckpointMaintenance = checkpoints
+        });
+    });
+
+    public static TheoryData<ContractCaseName> Cases => ContractCaseName.Of<ErasureStoreContract>();
+
+    [RequiresDockerTheory]
+    [MemberData(nameof(Cases))]
+    public Task Keeps_the_contract(ContractCaseName @case) => _contract.Cases.Named(@case.Value).Run();
+}
+
+[Collection(SqlServerCollection.Name)]
+public class SqlServerAuditRecordStoreContractTests(SqlServerFixture database)
+{
+    private readonly AuditRecordStoreContract _contract = new(_ =>
+        ValueTask.FromResult<IAuditRecordStore>(new SqlServerAuditRecordStore(database.Contexts)));
+
+    public static TheoryData<ContractCaseName> Cases => ContractCaseName.Of<AuditRecordStoreContract>();
 
     [RequiresDockerTheory]
     [MemberData(nameof(Cases))]

@@ -70,6 +70,16 @@ public sealed class WorkflowRunner
     /// </summary>
     private CommittedCheckpointRecorder? _recorder;
 
+    /// <summary>A request to stop at the next superstep boundary, from a node or from the drain.</summary>
+    private readonly RunYield _yield = new();
+
+    /// <summary>
+    /// Approvals raised in this run that were pending when raised, so that the raising node halted the
+    /// engine. A run that ends with any of them parks, even when they were decided before it looked:
+    /// otherwise a fast decision would let the run finish with the gated node never having run.
+    /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _haltedOn = new(StringComparer.Ordinal);
+
     /// <summary>Requests the engine raised in this run that have no answer yet.</summary>
     private readonly HashSet<string> _unanswered = new(StringComparer.Ordinal);
     /// <summary>
@@ -106,9 +116,30 @@ public sealed class WorkflowRunner
     public WorkflowRunner(WorkflowRunnerDependencies dependencies)
         => _deps = dependencies ?? throw new ArgumentNullException(nameof(dependencies));
 
+    /// <summary>
+    /// Asks the run to stop at the next superstep boundary: the checkpoint of the superstep in progress
+    /// is committed, the instance is made claimable from it, and no further superstep starts here. The
+    /// drain asks this of every run, so that a shutdown loses no superstep and waits for none.
+    /// </summary>
+    public void RequestYield() => _yield.Request();
+
+    /// <summary>True once a yield has been asked for.</summary>
+    public bool YieldRequested => _yield.Requested;
+
     public async Task<RunOutcome> RunAsync(WorkflowInstance instance, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(instance);
+
+        // Everything this run writes is the instance's tenant's: its stores see that tenant only.
+        using IDisposable scope = TenantScope.Begin(instance.TenantId);
+        string runId = instance.CorrelationId ?? instance.InstanceId;
+        using IDisposable run = Middlewares.Telemetry.BeginRun(runId);
+        using IDisposable? logScope = _deps.Logger.BeginScope(new Dictionary<string, object?>
+        {
+            [Middlewares.Telemetry.TenantIdAttribute] = instance.TenantId,
+            [Middlewares.Telemetry.RunIdAttribute] = runId,
+            ["workflow.instance_id"] = instance.InstanceId
+        });
 
         WorkflowDescriptor? descriptor;
         try
@@ -141,6 +172,7 @@ public sealed class WorkflowRunner
             WorkflowName = instance.WorkflowName,
             WorkflowVersion = instance.WorkflowVersion,
             Attempt = instance.AttemptCount + 1,
+            RunId = instance.CorrelationId ?? instance.InstanceId,
             Context = instance.ContextJson,
             Services = _deps.Services
         };
@@ -194,7 +226,7 @@ public sealed class WorkflowRunner
 
         Workflow workflow = await descriptor.Definition.BuildAsync(buildContext, cancellationToken).ConfigureAwait(false);
 
-        _recorder = new CommittedCheckpointRecorder(_deps.Checkpoints, _deps.Instances, instance.InstanceId);
+        _recorder = new CommittedCheckpointRecorder(_deps.Checkpoints, _deps.Instances, instance.InstanceId, _yield);
         CheckpointManager checkpointManager = CheckpointManager.CreateJson(_recorder);
         _latestCheckpointId = instance.LatestCheckpointId;
 
@@ -221,14 +253,26 @@ public sealed class WorkflowRunner
         await using (run.ConfigureAwait(false))
         {
             RunOutcome outcome;
+            using var pumping = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            Task watchdog = _yield.StopPumpWhenReachedAsync(pumping, cancellationToken);
             try
             {
-                outcome = await PumpAsync(run, instance, descriptor, invocation, cancellationToken).ConfigureAwait(false);
+                outcome = await PumpAsync(run, instance, descriptor, invocation, pumping.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
+                _yield.Release();
                 await run.CancelRunAsync().ConfigureAwait(false);
                 throw;
+            }
+            catch (OperationCanceledException) when (_yield.ReachedCheckpointId is { } yieldedAt)
+            {
+                outcome = await YieldAsync(run, instance, yieldedAt, cancellationToken).ConfigureAwait(false);
+            }
+            finally
+            {
+                _yield.Release();
+                await watchdog.ConfigureAwait(false);
             }
 
             invocation.Items["outcome"] = outcome;
@@ -260,6 +304,7 @@ public sealed class WorkflowRunner
             // warnings are workflow errors and warnings).
             await foreach (WorkflowEvent evt in run.WatchStreamAsync(blockOnPendingRequest: false, cancellationToken).ConfigureAwait(false))
             {
+                _yield.Touch();
                 switch (evt)
                 {
                     case SuperStepStartedEvent started:
@@ -431,9 +476,12 @@ public sealed class WorkflowRunner
             IReadOnlyList<ApprovalRequest> pending =
                 await _deps.Approvals.ListForInstanceAsync(instance.InstanceId, cancellationToken).ConfigureAwait(false);
 
-            if (pending.Any(a => a.State == ApprovalState.Pending))
+            // A node halted on an approval this run raised: park, even if it is already decided, and the
+            // look after the park wakes the instance so that the node runs again with the decision.
+            if (!_haltedOn.IsEmpty || pending.Any(a => a.State == ApprovalState.Pending))
             {
                 await ParkAsync(instance, InstanceStatus.AwaitingApproval, "approval", cancellationToken).ConfigureAwait(false);
+                await WakeIfDecidedMeanwhileAsync(instance, cancellationToken).ConfigureAwait(false);
                 return new RunOutcome(InstanceStatus.AwaitingApproval, null, null, null);
             }
         }
@@ -533,7 +581,9 @@ public sealed class WorkflowRunner
             Gates = new GateEvaluator(
                 instance.WorkflowName, instance.WorkflowVersion, instance.TenantId, gates,
                 _deps.GatePolicies, _deps.Approvals),
-            Approvals = _deps.ApprovalService,
+            Approvals = _deps.ApprovalService is { } approvalService
+                ? new HaltRecordingCoordinator(approvalService, _haltedOn)
+                : null,
             Services = _deps.Services,
             Audit = audit,
             Notify = new NodeNotifier(
@@ -541,6 +591,7 @@ public sealed class WorkflowRunner
                 _deps.Events, _deps.Sequencer, _notifications,
                 () => _currentSuperstep, _deps.Clock, instance.WorkflowName),
             DeliveryStarted = StartDelivery,
+            RequestYield = _yield.Request,
             AnnounceBeforePark = (executorId, delivery) => AnnounceBeforeParkAsync(instance, executorId, delivery),
             SuperstepAccessor = () => _currentSuperstep
         };
@@ -674,7 +725,10 @@ public sealed class WorkflowRunner
         DateTimeOffset now = _deps.Clock.GetUtcNow();
         int nextAttempt = instance.AttemptCount + 1;
         bool attemptsExhausted = nextAttempt >= instance.MaxAttempts;
-        bool lifetimeExceeded = now - instance.CreatedAt > _deps.Options.Retry.MaxLifetime;
+        // Time spent running, not since creation: a run that waited two days for an approver and then
+        // meets a transient failure is retried. The instance's own lifetime wins over the host's.
+        TimeSpan lifetime = instance.MaxLifetime ?? _deps.Options.Retry.MaxLifetime;
+        bool lifetimeExceeded = instance.ActiveTime(now) > lifetime;
 
         switch (disposition)
         {
@@ -782,13 +836,68 @@ public sealed class WorkflowRunner
     }
 
     /// <summary>
+    /// Closes the race with a decision taken while this run still held the instance: the decision found
+    /// it running and could not wake it, and the run parked afterwards. Whichever of the two sees the
+    /// other's write wakes the instance; if both do, the second transition is refused.
+    /// </summary>
+    private async Task WakeIfDecidedMeanwhileAsync(WorkflowInstance instance, CancellationToken cancellationToken)
+    {
+        if (_deps.Approvals is not { } approvals)
+        {
+            return;
+        }
+
+        IReadOnlyList<ApprovalRequest> all =
+            await approvals.ListForInstanceAsync(instance.InstanceId, cancellationToken).ConfigureAwait(false);
+        if (all.Any(a => a.State == ApprovalState.Pending))
+        {
+            return;
+        }
+
+        await _deps.Instances.TryTransitionAsync(
+            instance.InstanceId, InstanceStatus.AwaitingApproval, InstanceStatus.Dispatchable,
+            m => m.ClearLease = true, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Ends the run at the boundary the engine is held at: the instance is made claimable from the
+    /// checkpoint just committed, the yield is announced, and the engine is stopped before it takes
+    /// another superstep.
+    /// </summary>
+    private async Task<RunOutcome> YieldAsync(StreamingRun run, WorkflowInstance instance, string checkpointId, CancellationToken cancellationToken)
+    {
+        _recorder?.Stop();
+        _latestCheckpointId = checkpointId;
+
+        bool yielded = await _deps.Instances.TryTransitionAsync(
+            instance.InstanceId, InstanceStatus.Running, InstanceStatus.Dispatchable, m =>
+            {
+                m.LatestCheckpointId = checkpointId;
+                m.ClearLease = true;
+            }, CancellationToken.None).ConfigureAwait(false);
+
+        if (yielded)
+        {
+            await PublishAsync(instance, WorkflowEventTypes.WorkflowYielded, new
+            {
+                superstep = _currentSuperstep,
+                checkpointId
+            }, null, CancellationToken.None).ConfigureAwait(false);
+        }
+
+        _yield.Release();
+        await run.CancelRunAsync().ConfigureAwait(false);
+        return new RunOutcome(InstanceStatus.Dispatchable, null, "Yielded", null);
+    }
+
+    /// <summary>
     /// The checkpoint store as the engine sees it in one run: a committed checkpoint is written on the
     /// instance as it is committed, one pointer per superstep, while the instance is running and until
     /// the run decides it is over. A write that arrives after the run parked or failed is refused by
     /// the store's transition, so it cannot move a parked instance past the delivery it parked on.
     /// </summary>
     private sealed class CommittedCheckpointRecorder(
-        ICheckpointStore<JsonElement> inner, IInstanceStore instances, string instanceId) : ICheckpointStore<JsonElement>
+        ICheckpointStore<JsonElement> inner, IInstanceStore instances, string instanceId, RunYield yield) : ICheckpointStore<JsonElement>
     {
         private volatile bool _recording = true;
 
@@ -803,6 +912,14 @@ public sealed class WorkflowRunner
                 await instances.TryTransitionAsync(
                     instanceId, InstanceStatus.Running, InstanceStatus.Running,
                     m => m.LatestCheckpointId = committed.CheckpointId, CancellationToken.None).ConfigureAwait(false);
+
+                // A yield was asked for: hold the engine here, between the superstep just committed
+                // and the next, until the run loop has parked the instance; then stop it.
+                if (yield.Requested)
+                {
+                    await yield.HoldAtBoundaryAsync(committed.CheckpointId).ConfigureAwait(false);
+                    throw new OperationCanceledException("The run yielded at a superstep boundary.");
+                }
             }
 
             return committed;
@@ -1182,7 +1299,16 @@ public sealed class WorkflowRunner
             ?? throw new WorkflowValidationException("context", "Context payload deserialized to null.");
     }
 
-    private static string Describe(Exception error) => $"{error.GetType().Name}: {error.Message}";
+    /// <summary>
+    /// The terminal reason of a failure: its type and message, and the stable code of a gateway
+    /// refusal or a declared dead-stop, so a reader can act on <c>quota.exceeded</c> without parsing prose.
+    /// </summary>
+    private static string Describe(Exception error) => error switch
+    {
+        Prism.Gateway.ModelException { Code: { Length: > 0 } code } => $"{error.GetType().Name} ({code}): {error.Message}",
+        WorkflowDeadStopException { Code: { Length: > 0 } code } => $"{error.GetType().Name} ({code}): {error.Message}",
+        _ => $"{error.GetType().Name}: {error.Message}"
+    };
 
     private static string? Describe(object? value)
         => value is null ? null : SafeSerialize(value);
@@ -1197,5 +1323,110 @@ public sealed class WorkflowRunner
         {
             return JsonSerializer.Serialize(value.ToString());
         }
+    }
+}
+
+/// <summary>
+/// The yield of one run: asked for by a node or the drain, reached when the engine commits its next
+/// checkpoint, where the engine is held until the run loop has parked the instance.
+/// </summary>
+/// <remarks>
+/// The run loop lags the engine, so a flag it checked itself would let the engine start the next
+/// superstep before the loop saw the boundary. The checkpoint store is the one place the engine waits
+/// for us between two supersteps; holding it there is what makes "no further superstep" exact.
+/// </remarks>
+internal sealed class RunYield
+{
+    /// <summary>How long the run loop may stay idle, after the boundary is reached, before it is stopped.</summary>
+    internal static TimeSpan QuietPeriod { get; set; } = TimeSpan.FromMilliseconds(100);
+
+    private readonly TaskCompletionSource<string> _reached = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly TaskCompletionSource _released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile bool _requested;
+    private long _lastActivity = Environment.TickCount64;
+
+    public bool Requested => _requested;
+
+    /// <summary>The checkpoint the engine is held at, once it is.</summary>
+    public string? ReachedCheckpointId => _reached.Task.IsCompletedSuccessfully ? _reached.Task.Result : null;
+
+    public void Request() => _requested = true;
+
+    /// <summary>The run loop saw an event.</summary>
+    public void Touch() => Interlocked.Exchange(ref _lastActivity, Environment.TickCount64);
+
+    /// <summary>Lets a held engine go on, to be stopped. Safe to call more than once.</summary>
+    public void Release() => _released.TrySetResult();
+
+    /// <summary>Called by the checkpoint recorder: holds the engine at the boundary until released.</summary>
+    public Task HoldAtBoundaryAsync(string checkpointId)
+    {
+        _reached.TrySetResult(checkpointId);
+        return _released.Task;
+    }
+
+    /// <summary>
+    /// Once the boundary is reached, lets the run loop drain the events the engine raised before it,
+    /// then stops the loop so that the runner can park the instance.
+    /// </summary>
+    public async Task StopPumpWhenReachedAsync(CancellationTokenSource pumping, CancellationToken cancellationToken)
+    {
+        try
+        {
+            Task finished = await Task.WhenAny(_reached.Task, _released.Task, Task.Delay(Timeout.Infinite, cancellationToken)).ConfigureAwait(false);
+            if (finished != _reached.Task)
+            {
+                return;
+            }
+
+            while (!_released.Task.IsCompleted
+                   && Environment.TickCount64 - Interlocked.Read(ref _lastActivity) < QuietPeriod.TotalMilliseconds)
+            {
+                await Task.Delay(QuietPeriod / 4, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (!_released.Task.IsCompleted)
+            {
+                await pumping.CancelAsync().ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // the run is stopping anyway
+        }
+        catch (ObjectDisposedException)
+        {
+            // the run finished first
+        }
+    }
+}
+
+/// <summary>
+/// The approval coordinator as a run's executors see it: records each raise that leaves its approval
+/// pending, which is a raise its node halts the engine on.
+/// </summary>
+internal sealed class HaltRecordingCoordinator(
+    IApprovalCoordinator inner, System.Collections.Concurrent.ConcurrentDictionary<string, byte> haltedOn) : IApprovalCoordinator
+{
+    public async ValueTask<ApprovalRequest> RaiseAsync(
+        string instanceId, string executorId, ApprovalGate gate, object? input, int superstep, CancellationToken cancellationToken)
+        => Record(await inner.RaiseAsync(instanceId, executorId, gate, input, superstep, cancellationToken).ConfigureAwait(false));
+
+    public async ValueTask<ApprovalRequest> RaiseAsync(
+        string instanceId, string executorId, ApprovalGate gate, object? input, int superstep,
+        ApprovalRaiseOptions options, CancellationToken cancellationToken)
+        => Record(await inner.RaiseAsync(instanceId, executorId, gate, input, superstep, options, cancellationToken).ConfigureAwait(false));
+
+    public ValueTask<ApprovalOutcome?> GetOutcomeAsync(string approvalId, CancellationToken cancellationToken)
+        => inner.GetOutcomeAsync(approvalId, cancellationToken);
+
+    private ApprovalRequest Record(ApprovalRequest approval)
+    {
+        if (approval.State == ApprovalState.Pending)
+        {
+            haltedOn.TryAdd(approval.ApprovalId, 0);
+        }
+
+        return approval;
     }
 }

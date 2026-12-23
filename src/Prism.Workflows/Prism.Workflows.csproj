@@ -66,6 +66,9 @@
     <PackageReference Include="Microsoft.Agents.AI.Workflows" Version="$(AgentFrameworkVersion)" />
     <!-- Backs the DSL's schema validation; the declarative front end ships in this package. -->
     <PackageReference Include="JsonSchema.Net" Version="7.3.4" />
-    <PackageReference Include="Microsoft.Extensions.AI.Abstractions" Version="10.11.0" />
+    <PackageReference Include="Microsoft.Extensions.AI.Abstractions" Version="$(MicrosoftExtensionsAIVersion)" />
+    <!-- The model node takes its client from Prism Gateway (FL-6). The abstractions only: a host adds the
+         gateway's engine and its providers. -->
+    <PackageReference Include="PrismAI.Gateway.Abstractions" Version="$(PrismGatewayVersion)" />
   </ItemGroup>
 </Project>

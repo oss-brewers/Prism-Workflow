@@ -1,8 +1,8 @@
-# Prism.Workflows.Stores.SqlServer
+# Prism AI Workflow - SQL Server stores
 
-SQL Server stores for [Prism.Workflows](https://github.com/oss-brewers/Prism-Workflow), over EF Core.
+SQL Server stores for [Prism AI Workflow](https://github.com/oss-brewers/Prism-Workflow), over EF Core.
 
-`Prism.Workflows` ships in-memory stores so that it runs on its own. This package replaces them with
+`PrismAI.Workflow` ships in-memory stores so that it runs on its own. This package replaces them with
 durable ones: instances, events, logs, approvals, request-port requests, gate policies, audit, blobs and
 workflow checkpoints. The stores pass the same contract suite as the in-memory ones
 (`PrismAI.Workflow.Testing`), so the runtime cannot tell them apart.
@@ -24,7 +24,7 @@ builder.Services
     .AddBackgroundServices();
 
 builder.Services.AddSqlServerStores(
-    builder.Configuration.GetConnectionString("Prism Workflow")!,
+    builder.Configuration.GetConnectionString("PrismAIWorkflow")!,
     ensureDatabaseCreated: false);
 ```
 

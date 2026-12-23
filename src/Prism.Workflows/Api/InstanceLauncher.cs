@@ -27,6 +27,18 @@ public sealed record StartInstanceRequest
     public int? MaxAttempts { get; init; }
 
     /// <summary>
+    /// The principal starting the instance; segregation of duties refuses them as an approver of it.
+    /// Over HTTP this is the authenticated caller, whatever the body says.
+    /// </summary>
+    public string? InitiatorId { get; init; }
+
+    /// <summary>
+    /// How long the instance may spend running before a retryable failure becomes final. Null takes the
+    /// host's <c>Retry:MaxLifetimeHours</c>. Time parked does not count.
+    /// </summary>
+    public TimeSpan? MaxLifetime { get; init; }
+
+    /// <summary>
     /// Claims the new instance at once on the replica that accepted the start, rather than leaving it
     /// for the next poll of any replica's dispatcher. For interactive starts, whose first event a
     /// user is waiting for. Ignored for a duplicate start, and when this replica is draining or full:
@@ -54,14 +66,17 @@ public sealed class InstanceLauncher : IInstanceLauncher
     private readonly IInstanceStore _instances;
     private readonly TimeProvider _clock;
     private readonly Dispatch.DispatcherService? _dispatcher;
+    private readonly RetryOptions _retry;
 
     public InstanceLauncher(
-        IWorkflowRegistry registry, IInstanceStore instances, TimeProvider? clock = null, Dispatch.DispatcherService? dispatcher = null)
+        IWorkflowRegistry registry, IInstanceStore instances, TimeProvider? clock = null, Dispatch.DispatcherService? dispatcher = null,
+        Microsoft.Extensions.Options.IOptions<WorkflowHostOptions>? options = null)
     {
         _registry = registry;
         _instances = instances;
         _clock = clock ?? TimeProvider.System;
         _dispatcher = dispatcher;
+        _retry = options?.Value.Retry ?? new RetryOptions();
     }
 
     public async Task<StartResult> StartAsync(
@@ -91,6 +106,17 @@ public sealed class InstanceLauncher : IInstanceLauncher
             });
         }
 
+        if (request.MaxLifetime is { } lifetime && lifetime <= TimeSpan.Zero)
+        {
+            return new StartResult(StartResultKind.InvalidContext, Errors: new Dictionary<string, string[]>
+            {
+                ["maxLifetime"] = ["Must be positive."]
+            });
+        }
+
+        // Everything the start writes belongs to the tenant starting it.
+        using IDisposable scope = TenantScope.Begin(tenantId);
+
         ContextValidationResult validation = _registry.ValidateContext(descriptor, request.Context);
         if (!validation.IsValid)
         {
@@ -118,7 +144,9 @@ public sealed class InstanceLauncher : IInstanceLauncher
             ContextJson = request.Context?.GetRawText(),
             CorrelationId = request.CorrelationId,
             IdempotencyKey = idempotencyKey,
-            MaxAttempts = request.MaxAttempts ?? 5
+            MaxAttempts = request.MaxAttempts ?? _retry.MaxAttempts,
+            InitiatorId = request.InitiatorId,
+            MaxLifetime = request.MaxLifetime
         }, cancellationToken).ConfigureAwait(false);
 
         // The row is durable first, as for every start: a claim that fails or loses a race leaves an

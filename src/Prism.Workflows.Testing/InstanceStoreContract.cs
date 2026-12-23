@@ -633,6 +633,75 @@ public sealed class InstanceStoreContract
         Expect.Equal(Samples.NonAscii, read.TerminalReason, "non-ASCII text reads back unchanged");
     });
 
+    // ── Initiator, lifetime and active time ─────────────────────────────────────────────────────
+
+    public Task Initiator_and_lifetime_round_trip() => Run(nameof(Initiator_and_lifetime_round_trip), async (ctx, store) =>
+    {
+        WorkflowInstance created = await CreateAsync(ctx, store, Request(ctx) with { InitiatorId = "user:ana", MaxLifetime = TimeSpan.FromDays(3) });
+        WorkflowInstance read = await GetAsync(store, created.InstanceId);
+
+        Expect.Equal("user:ana", read.InitiatorId, "the initiator is stored");
+        Expect.Equal<TimeSpan?>(TimeSpan.FromDays(3), read.MaxLifetime, "the instance's own lifetime is stored");
+        Expect.Equal(TimeSpan.Zero, read.ActiveDuration, "a new instance has spent no time running");
+        Expect.Equal<DateTimeOffset?>(null, read.RunningSince, "a pending instance is not running");
+    });
+
+    /// <remarks>
+    /// N15: the retry lifetime counts time in the running state only, so a run that waited days for an
+    /// approver is not failed by its next transient error. The store keeps the count, because every
+    /// writer of the status goes through it.
+    /// </remarks>
+    public Task Active_time_accrues_only_while_running() => Run(nameof(Active_time_accrues_only_while_running), async (ctx, store) =>
+    {
+        WorkflowInstance instance = await CreateAsync(ctx, store, Request(ctx));
+        DateTimeOffset start = ctx.Clock.GetUtcNow();
+        await store.ClaimAsync(ctx.NewId("replica"), 10, Lease, start, default);
+        Expect.Equal<DateTimeOffset?>(start, (await GetAsync(store, instance.InstanceId)).RunningSince, "a claim starts a spell of running");
+
+        ctx.Clock.Advance(TimeSpan.FromMinutes(10));
+        await store.UpdateAsync(instance.InstanceId, m => { m.Status = InstanceStatus.AwaitingApproval; m.ClearLease = true; }, default);
+        WorkflowInstance parked = await GetAsync(store, instance.InstanceId);
+        Expect.Equal(TimeSpan.FromMinutes(10), parked.ActiveDuration, "leaving Running adds the spell to the active time");
+        Expect.Equal<DateTimeOffset?>(null, parked.RunningSince, "a parked instance is not running");
+
+        ctx.Clock.Advance(TimeSpan.FromDays(2));
+        Expect.That(await store.TryTransitionAsync(instance.InstanceId, InstanceStatus.AwaitingApproval, InstanceStatus.Dispatchable, null, default),
+            "a decision wakes the instance");
+        await store.ClaimAsync(ctx.NewId("replica"), 10, Lease, ctx.Clock.GetUtcNow(), default);
+
+        ctx.Clock.Advance(TimeSpan.FromMinutes(5));
+        await store.UpdateAsync(instance.InstanceId, m => { m.Status = InstanceStatus.Completed; m.ClearLease = true; }, default);
+        WorkflowInstance done = await GetAsync(store, instance.InstanceId);
+        Expect.Equal(TimeSpan.FromMinutes(15), done.ActiveDuration, "two days parked do not count; two spells of running do");
+    });
+
+    /// <remarks>
+    /// FL-12: a tenant at its limit has its further instances wait, and another tenant's are claimed.
+    /// The count is the store's, so the limit holds across replicas.
+    /// </remarks>
+    public Task Claim_respects_a_limit_for_each_tenant() => Run(nameof(Claim_respects_a_limit_for_each_tenant), async (ctx, store) =>
+    {
+        string busy = ctx.NewTenant();
+        string quiet = ctx.NewTenant();
+        string[] busyIds = [.. await Task.WhenAll(Enumerable.Range(0, 4).Select(async _ => (await CreateAsync(ctx, store, Request(ctx, busy))).InstanceId))];
+        string quietId = (await CreateAsync(ctx, store, Request(ctx, quiet))).InstanceId;
+        var options = new InstanceClaimOptions { MaxConcurrentPerTenant = 2 };
+        DateTimeOffset now = ctx.Clock.GetUtcNow();
+
+        IReadOnlyList<WorkflowInstance> first = await store.ClaimAsync(ctx.NewId("replica"), 10, Lease, now, options, default);
+        Expect.Equal(2, first.Count(i => i.TenantId == busy), "a tenant gets no more than its limit");
+        Expect.Contains(first.Select(i => i.InstanceId), quietId, "another tenant's instance is claimed beside it");
+
+        IReadOnlyList<WorkflowInstance> second = await store.ClaimAsync(ctx.NewId("replica"), 10, Lease, now, options, default);
+        Expect.Equal(0, second.Count(i => i.TenantId == busy), "another replica's claim counts the running instances too");
+
+        string done = first.First(i => i.TenantId == busy).InstanceId;
+        await store.UpdateAsync(done, m => { m.Status = InstanceStatus.Completed; m.ClearLease = true; }, default);
+        IReadOnlyList<WorkflowInstance> third = await store.ClaimAsync(ctx.NewId("replica"), 10, Lease, now, options, default);
+        Expect.Equal(1, third.Count(i => i.TenantId == busy), "a finished instance frees one place");
+        Expect.That(busyIds.Contains(third.Single(i => i.TenantId == busy).InstanceId), "the place goes to one of the tenant's waiting instances");
+    });
+
     // ── Plumbing ────────────────────────────────────────────────────────────────────────────────
 
     private Task Run(string name, Func<StoreContractContext, IInstanceStore, Task> body)

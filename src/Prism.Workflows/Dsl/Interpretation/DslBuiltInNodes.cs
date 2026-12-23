@@ -1,6 +1,7 @@
 using System.Net.Http;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Prism.Gateway;
 using Prism.Workflows.Abstractions;
 using Prism.Workflows.Core;
 using Prism.Workflows.Dsl.Expressions;
@@ -209,6 +210,13 @@ internal static class DslBuiltInNodes
             SendIdempotencyKey = node.SendIdempotencyKey
         };
 
+        // The host's Egress options widen every document's list and decide whether it is enforced.
+        if (context.Optional<Microsoft.Extensions.Options.IOptions<WorkflowHostOptions>>()?.Value.Egress is { } egress)
+        {
+            options.AllowedHosts = [.. options.AllowedHosts.Concat(egress.AllowedHosts).Distinct(StringComparer.OrdinalIgnoreCase)];
+            options.EnforceEgress = egress.Enforce;
+        }
+
         if (node.SuccessCodes.Count > 0)
         {
             options.SuccessCodes = [.. node.SuccessCodes];
@@ -278,14 +286,36 @@ internal static class DslBuiltInNodes
             EmitCompletion = node.EmitCompletion
         };
 
-        var resolver = context.Optional<IChatClientResolver>();
-        Func<string, IChatClient> clientResolver = resolver is not null
-            ? resolver.Resolve
-            : _ => context.Require<IChatClient>();
-
-        var inner = new LlmExecutor(node.Id, options, clientResolver, context.Optional<IModelPricing>());
-
+        var inner = CreateLlmExecutor(node.Id, options, context.Services);
         return new DslHostedExecutor(node, inner, inner.ExecuteTerminalAsync, ProjectLlm, clock);
+    }
+
+    /// <summary>
+    /// The model node for a document: on Prism Gateway when it is registered, otherwise on the
+    /// obsolete <see cref="IChatClientResolver"/> or a single <see cref="IChatClient"/>.
+    /// </summary>
+    /// <exception cref="DslInterpretationException">None of the three is registered; the message names the fix.</exception>
+    internal static LlmExecutor CreateLlmExecutor(string nodeId, LlmOptions options, IServiceProvider? services)
+    {
+        if (services?.GetService(typeof(IModelGateway)) is IModelGateway gateway)
+        {
+            return new LlmExecutor(nodeId, options, gateway);
+        }
+
+#pragma warning disable CS0618 // the resolver path, kept for one major version
+        var pricing = services?.GetService(typeof(IModelPricing)) as IModelPricing;
+        if (services?.GetService(typeof(IChatClientResolver)) is IChatClientResolver resolver)
+        {
+            return new LlmExecutor(nodeId, options, resolver.Resolve, pricing);
+        }
+
+        if (services?.GetService(typeof(IChatClient)) is IChatClient client)
+        {
+            return new LlmExecutor(nodeId, options, _ => client, pricing);
+        }
+#pragma warning restore CS0618
+
+        throw new DslInterpretationException(ModelNodeStartupCheck.NoModelServiceMessage(nodeId));
     }
 
     /// <summary>
@@ -306,6 +336,8 @@ internal static class DslBuiltInNodes
             ["inputTokens"] = result.InputTokens,
             ["outputTokens"] = result.OutputTokens,
             ["costUsd"] = result.CostUsd,
+            ["cost"] = result.Cost,
+            ["currency"] = result.Currency,
             ["finishReason"] = result.FinishReason,
             ["elapsedMs"] = (long)result.Elapsed.TotalMilliseconds
         });
@@ -438,13 +470,16 @@ internal static class DslBuiltInNodes
 }
 
 /// <summary>
-/// Resolves a chat client by model name.
+/// Resolves a chat client by model name. Obsolete: register Prism Gateway (<c>AddPrismGateway</c>),
+/// which the model node uses before this.
 /// </summary>
 /// <remarks>
-/// A document names its model as a string, and a host serving several models needs some way to map
-/// that to a client. Optional: a host with one model registers an <see cref="IChatClient"/> and
-/// nothing else.
+/// A document names its model as a string, and a host serving several models needed some way to map
+/// that to a client. The gateway does that now, with the model policy, quotas, prices and the usage
+/// ledger of the suite. This interface, and a bare <see cref="IChatClient"/> registration, still work
+/// when no gateway is registered, with a warning at start-up, until the next major version.
 /// </remarks>
+[Obsolete("Register Prism Gateway with AddPrismGateway: the model node takes its client from IModelGateway. Removed in the next major version.")]
 public interface IChatClientResolver
 {
     IChatClient Resolve(string model);

@@ -18,10 +18,18 @@ public class OpenTelemetryMiddlewareTests
     [Fact]
     public async Task Creates_a_span_tagged_with_workflow_and_executor_identity()
     {
-        var activities = new List<Activity>();
-        using ActivityListener listener = Listen(activities);
+        // A source of this test's own: the shared one also carries the spans of tests running beside it.
+        using var source = new ActivitySource($"{Telemetry.SourceName}.test.{Guid.NewGuid():N}");
+        var activities = new System.Collections.Concurrent.ConcurrentQueue<Activity>();
+        using var listener = new ActivityListener
+        {
+            ShouldListenTo = s => ReferenceEquals(s, source),
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = activities.Enqueue
+        };
+        ActivitySource.AddActivityListener(listener);
 
-        var middleware = new OpenTelemetryExecutorMiddleware();
+        var middleware = new OpenTelemetryExecutorMiddleware(source);
         ExecutorInvocationContext context = TestFactory.Invocation();
 
         await middleware.InvokeAsync(context, (_, _) => ValueTask.CompletedTask, default);

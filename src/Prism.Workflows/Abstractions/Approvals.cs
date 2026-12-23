@@ -19,6 +19,19 @@ public enum ExpiryAction
     Escalate
 }
 
+/// <summary>What a rejection at a gate does to the instance.</summary>
+public enum RejectionAction
+{
+    /// <summary>The instance dead-stops. Today's behaviour, and the default.</summary>
+    DeadStop,
+
+    /// <summary>
+    /// The node runs with the rejection as its input, an <see cref="ApprovalOutcome"/> carrying the
+    /// decider and the reason, and the instance continues. The node must accept that type.
+    /// </summary>
+    ReturnToNode
+}
+
 public enum ApprovalState
 {
     Pending,
@@ -58,8 +71,23 @@ public sealed record ApprovalGate
     public TimeSpan Expiry { get; init; } = TimeSpan.FromHours(24);
     public ExpiryAction OnExpiry { get; init; } = ExpiryAction.DeadStop;
     public IReadOnlyList<string> EscalationAssignees { get; init; } = [];
+
+    /// <summary>
+    /// How much longer an escalated approval stays open. Null extends it by <see cref="Expiry"/> again.
+    /// </summary>
+    public TimeSpan? EscalationWindow { get; init; }
+
     public bool AllowModification { get; init; }
     public bool RequireSegregationOfDuties { get; init; }
+
+    /// <summary>What a rejection does: dead-stop the instance, or hand the rejection to the node.</summary>
+    public RejectionAction OnRejection { get; init; } = RejectionAction.DeadStop;
+
+    /// <summary>
+    /// The definition declared the node as taking no gate: a tenant's policy for it is refused when
+    /// written and ignored when evaluated. Set by <see cref="WorkflowBuildContext.UngatedNode(IHostExecutor)"/>.
+    /// </summary>
+    public bool Ungated { get; init; }
 
     /// <summary>
     /// Marks this gate as the author's floor. Tenant configuration may still tighten a locked gate,
@@ -130,6 +158,21 @@ public sealed class ApprovalGateBuilder
         return this;
     }
 
+    /// <summary>How much longer an escalated approval stays open; see <see cref="ApprovalGate.EscalationWindow"/>.</summary>
+    public ApprovalGateBuilder EscalationWindow(TimeSpan window)
+    {
+        if (window <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(window));
+        _gate = _gate with { EscalationWindow = window };
+        return this;
+    }
+
+    /// <summary>What a rejection does; see <see cref="ApprovalGate.OnRejection"/>.</summary>
+    public ApprovalGateBuilder OnRejection(RejectionAction action)
+    {
+        _gate = _gate with { OnRejection = action };
+        return this;
+    }
+
     public ApprovalGateBuilder AllowModification(bool allow = true)
     {
         _gate = _gate with { AllowModification = allow };
@@ -176,6 +219,54 @@ public sealed record ApprovalRequest
     public required DateTimeOffset ExpiresAt { get; init; }
     public ExpiryAction OnExpiry { get; init; } = ExpiryAction.DeadStop;
     public bool EscalatedOnce { get; init; }
+
+    /// <summary>Who an escalation hands the approval to.</summary>
+    public IReadOnlyList<string> EscalationAssignees { get; init; } = [];
+
+    /// <summary>How long an escalation extends the approval by. Null extends it by its original window.</summary>
+    public TimeSpan? EscalationWindow { get; init; }
+
+    /// <summary>What a rejection does to the instance.</summary>
+    public RejectionAction OnRejection { get; init; } = RejectionAction.DeadStop;
+
+    /// <summary>
+    /// Makes a raise idempotent: a second raise for the same instance with the same key returns the first
+    /// approval. A replayed superstep raises with the key it raised with before, so it creates nothing new.
+    /// </summary>
+    public string? IdempotencyKey { get; init; }
+
+    /// <summary>
+    /// True for an approval a node raised itself through <see cref="IApprovalCoordinator"/>, rather than a
+    /// gate in front of the node. Such an approval always returns its outcome to the node.
+    /// </summary>
+    public bool RaisedByNode { get; init; }
+}
+
+/// <summary>
+/// The outcome of an approval, as a node receives it: after a gate with
+/// <see cref="RejectionAction.ReturnToNode"/> rejects, or when a node that raised an approval itself
+/// is resumed.
+/// </summary>
+public sealed record ApprovalOutcome
+{
+    public required string ApprovalId { get; init; }
+
+    /// <summary>The state the approval ended in: approved, rejected or expired.</summary>
+    public required ApprovalState State { get; init; }
+
+    public bool Approved => State == ApprovalState.Approved;
+
+    /// <summary>Who decided; for an expiry, the system principal that applied it.</summary>
+    public string? DeciderId { get; init; }
+
+    /// <summary>The decider's comment, which for a rejection is the reason.</summary>
+    public string? Reason { get; init; }
+
+    /// <summary>An approver's amended input, as JSON, when the gate allowed modification.</summary>
+    public string? ModifiedInputJson { get; init; }
+
+    /// <summary>The input the approval was raised over, as JSON.</summary>
+    public string? ProposedInputJson { get; init; }
 }
 
 public sealed record ApprovalDecision

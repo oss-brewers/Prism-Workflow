@@ -312,6 +312,117 @@ public sealed class ApprovalStoreContract
         Expect.Equal(vote.DecidedAt, recorded.DecidedAt, "the decision time reads back as written");
     });
 
+    /// <remarks>
+    /// N6: a sweeper on each replica. Each approval must be processed once, so a claim marks what it
+    /// returns and a second claim skips it.
+    /// </remarks>
+    public Task Concurrent_sweepers_never_claim_one_expired_approval_twice() =>
+        Run(nameof(Concurrent_sweepers_never_claim_one_expired_approval_twice), async (ctx, store) =>
+        {
+            DateTimeOffset now = ctx.Clock.GetUtcNow();
+            var mine = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < 30; i++)
+            {
+                ApprovalRequest due = Request(ctx, expiresAt: now.AddMinutes(-1));
+                await CreateAsync(ctx, store, due);
+                mine.Add(due.ApprovalId);
+            }
+
+            Contention.Outcome<List<string>>[] outcomes = await Contention.RaceAsync(6, async _ =>
+            {
+                var taken = new List<string>();
+                for (int round = 0; round < 10; round++)
+                {
+                    taken.AddRange((await store.ClaimExpiredAsync(now, 4, default)).Select(a => a.ApprovalId));
+                }
+
+                return taken;
+            });
+
+            Contention.NoneThrew(outcomes, "sweepers that race for expired approvals all succeed");
+            string[] claimed = [.. outcomes.SelectMany(o => o.Result!).Where(mine.Contains)];
+            Expect.Equal(claimed.Length, claimed.Distinct(StringComparer.Ordinal).Count(), "no expired approval is claimed by two sweepers");
+            Expect.Equal(mine.Count, claimed.Length, "every expired approval is claimed by one sweeper");
+        });
+
+    public Task A_claim_lapses_so_a_dead_sweepers_approvals_are_claimed_again() =>
+        Run(nameof(A_claim_lapses_so_a_dead_sweepers_approvals_are_claimed_again), async (ctx, store) =>
+        {
+            DateTimeOffset now = ctx.Clock.GetUtcNow();
+            ApprovalRequest due = Request(ctx, expiresAt: now.AddMinutes(-1));
+            await CreateAsync(ctx, store, due);
+
+            Expect.Contains((await store.ClaimExpiredAsync(now, 100, default)).Select(a => a.ApprovalId), due.ApprovalId,
+                "an expired approval is claimed");
+            Expect.DoesNotContain((await store.ClaimExpiredAsync(now.AddSeconds(30), 100, default)).Select(a => a.ApprovalId), due.ApprovalId,
+                "a claimed approval is not claimed again while the claim holds");
+            Expect.Contains((await store.ClaimExpiredAsync(now.AddHours(1), 100, default)).Select(a => a.ApprovalId), due.ApprovalId,
+                "a claim nobody acted on lapses, and the approval is claimed again");
+        });
+
+    public Task A_raise_with_a_used_idempotency_key_returns_the_first_approval() =>
+        Run(nameof(A_raise_with_a_used_idempotency_key_returns_the_first_approval), async (ctx, store) =>
+        {
+            string instance = ctx.NewId("inst");
+            ApprovalRequest first = Request(ctx, instanceId: instance) with { IdempotencyKey = "call-1" };
+            ApprovalRequest replay = Request(ctx, instanceId: instance) with { IdempotencyKey = "call-1", Reason = "replayed" };
+            ApprovalRequest other = Request(ctx) with { IdempotencyKey = "call-1" };
+
+            await CreateAsync(ctx, store, first);
+            ApprovalRequest returned = await store.CreateAsync(replay, default);
+            await CreateAsync(ctx, store, other);
+
+            Expect.Equal(first.ApprovalId, returned.ApprovalId, "a second raise with the key returns the first approval");
+            Expect.Equal(1, (await store.ListForInstanceAsync(instance, default)).Count, "and creates nothing");
+            Expect.Null((await store.GetAsync(replay.ApprovalId, default)), "the replay's own id was never stored");
+            Expect.Equal(first.ApprovalId, (await store.FindByIdempotencyKeyAsync(instance, "call-1", default))?.ApprovalId,
+                "the approval can be found by its key");
+            Expect.NotNull(await store.GetAsync(other.ApprovalId, default), "the same key on another instance is another approval");
+        });
+
+    public Task Concurrent_raises_with_one_key_create_one_approval() =>
+        Run(nameof(Concurrent_raises_with_one_key_create_one_approval), async (ctx, store) =>
+        {
+            string instance = ctx.NewId("inst");
+            ctx.OnDispose(async () => await store.CancelForInstanceAsync(instance, default));
+
+            Contention.Outcome<ApprovalRequest>[] outcomes = await Contention.RaceAsync(8, async _ =>
+                await store.CreateAsync(Request(ctx, instanceId: instance) with { IdempotencyKey = "step-4" }, default));
+
+            Contention.NoneThrew(outcomes, "a raise that loses the race for a key returns the winner rather than failing");
+            Expect.Equal(1, outcomes.Select(o => o.Result!.ApprovalId).Distinct().Count(), "every raise returns the same approval");
+            Expect.Equal(1, (await store.ListForInstanceAsync(instance, default)).Count, "one approval is stored");
+        });
+
+    public Task Escalation_reassigns_extends_and_happens_once() =>
+        Run(nameof(Escalation_reassigns_extends_and_happens_once), async (ctx, store) =>
+        {
+            DateTimeOffset now = ctx.Clock.GetUtcNow();
+            ApprovalRequest approval = Request(ctx, assignees: ["alice"], expiresAt: now.AddMinutes(-1));
+            await CreateAsync(ctx, store, approval);
+            Expect.Contains((await store.ClaimExpiredAsync(now, 100, default)).Select(a => a.ApprovalId), approval.ApprovalId,
+                "the approval is claimed when it expires");
+
+            DateTimeOffset extended = now.AddHours(2);
+            Expect.That(await store.TryEscalateAsync(approval.ApprovalId, ["alice", "bob"], extended, default),
+                "a pending approval escalates once");
+
+            ApprovalRequest escalated = await GetAsync(store, approval.ApprovalId);
+            Expect.Sequence(["alice", "bob"], escalated.Assignees.Order(StringComparer.Ordinal), "escalation reassigns the approval");
+            Expect.Equal(extended, escalated.ExpiresAt, "escalation extends the expiry");
+            Expect.That(escalated.EscalatedOnce, "escalation is recorded");
+            Expect.Equal(ApprovalState.Pending, escalated.State, "an escalated approval stays pending");
+
+            Expect.That(!await store.TryEscalateAsync(approval.ApprovalId, ["carol"], extended.AddHours(1), default),
+                "an approval escalates only once");
+            Expect.DoesNotContain((await store.ClaimExpiredAsync(now.AddHours(1), 100, default)).Select(a => a.ApprovalId), approval.ApprovalId,
+                "an escalated approval is not due before its new expiry");
+            Expect.Contains((await store.ClaimExpiredAsync(extended.AddSeconds(1), 100, default)).Select(a => a.ApprovalId), approval.ApprovalId,
+                "it is claimed again once its new expiry passes, whatever the earlier claim");
+            Expect.Contains((await store.QueryPendingAsync(null, ["bob"], 500, default)).Select(a => a.ApprovalId), approval.ApprovalId,
+                "the escalation assignee finds it in the queue");
+        });
+
     private Task Run(string name, Func<StoreContractContext, IApprovalStore, Task> body)
         => ContractRunner.RunAsync(name, _create, body);
 

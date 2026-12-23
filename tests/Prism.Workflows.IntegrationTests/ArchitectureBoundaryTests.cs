@@ -226,11 +226,11 @@ public class ArchitectureBoundaryTests
     }
 
     [Fact]
-    public void Every_framework_contract_the_host_implements_is_an_infrastructure_adapter()
+    public void The_host_implements_no_framework_contract()
     {
-        // The host may still implement a storage contract — the SQLite audit-record store lives
-        // here with its migrations — but each such type must be a named adapter for a specific
-        // technology, not framework logic that drifted back into the deployable.
+        // Every store, transport and backplane lives in an adapter package. The SQLite audit-record
+        // store was the last one in the host; it went when audit records moved into the configured
+        // database (plan FL-8), so one backup of one database holds everything the host wrote.
         Type[] contracts =
         [
             typeof(IInstanceStore), typeof(IEventStore), typeof(ILogStore), typeof(IApprovalStore),
@@ -238,22 +238,14 @@ public class ArchitectureBoundaryTests
             typeof(IDomainEventBroker), typeof(IDomainEventSubscriptionStore), typeof(IAuditRecordStore)
         ];
 
-        string[] adapters = Host.GetTypes()
+        Host.GetTypes()
             .Where(t => t is { IsClass: true, IsAbstract: false })
             .Where(t => contracts.Any(c => c.IsAssignableFrom(t)))
             .Select(t => t.Name)
-            .ToArray();
+            .Should().BeEmpty("framework contracts are implemented by adapter packages, not by the deployable");
 
-        adapters.Should().NotBeEmpty("the host supplies the audit-record store it configures");
-
-        // The prefix is the technology the adapter speaks. Adding one here is a deliberate act;
-        // an adapter named for what it does rather than what it talks to is framework logic that
-        // has drifted back into the deployable. Transports and SQL Server are not on this list
-        // because they no longer live in the host at all; the SQLite audit-record store does.
-        string[] technologies = ["Sqlite"];
-
-        adapters.Should().OnlyContain(
-            n => technologies.Any(t => n.StartsWith(t, StringComparison.Ordinal)));
+        Host.GetReferencedAssemblies().Select(a => a.Name)
+            .Should().NotContain("Microsoft.EntityFrameworkCore.Sqlite", "the host keeps no file of its own");
     }
 
     [Fact]

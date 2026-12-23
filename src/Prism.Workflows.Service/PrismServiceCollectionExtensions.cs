@@ -1,8 +1,12 @@
+using Prism.Gateway;
 using Prism.Workflows.Messaging.RabbitMQ;
 using Prism.Workflows.Cache.Redis;
 using Prism.Workflows.Api;
 using Prism.Workflows.Service.ControlPlane;
 using Prism.Workflows.Stores.SqlServer;
+using Prism.Workflows.Stores.PostgreSql;
+using Prism.Workflows.Messaging.PostgreSql;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -28,6 +32,24 @@ public sealed class PrismServiceOptions
     /// in-process broker in place, which is correct for a single-service deployment.
     /// </summary>
     public string? RabbitMqConnectionString { get; set; }
+
+    /// <summary>
+    /// The suite's database. When set, every store — audit records included — is PostgreSQL, and so is
+    /// messaging unless Redis or RabbitMQ is configured: one database, one backup.
+    /// </summary>
+    public string? PostgreSqlConnectionString { get; set; }
+
+    /// <summary>
+    /// Applies the schema's migrations at start-up. For a development host or a single-process deployment;
+    /// elsewhere the migrator runs as its own step, under the owner role.
+    /// </summary>
+    public bool PostgreSqlMigrateOnStart { get; set; }
+
+    /// <summary>
+    /// Whether to register Prism Gateway, with its OpenAI, Anthropic, OpenAI-compatible and Ollama providers,
+    /// as the model node's client. Null: when the <c>Prism:Gateway</c> section is configured.
+    /// </summary>
+    public bool? UseGateway { get; set; }
 }
 
 /// <summary>
@@ -59,7 +81,9 @@ public static class PrismServiceCollectionExtensions
             RedisConnectionString = configuration["Prism:Redis:ConnectionString"],
             EnsureDatabaseCreated = configuration.GetValue("Prism:SqlServer:EnsureDatabaseCreated", false),
             RedisMaxStreamLength = configuration.GetValue("Prism:Redis:MaxStreamLength", 10_000),
-            RabbitMqConnectionString = configuration["Prism:RabbitMq:ConnectionString"]
+            RabbitMqConnectionString = configuration["Prism:RabbitMq:ConnectionString"],
+            PostgreSqlConnectionString = configuration["Prism:PostgreSql:ConnectionString"],
+            PostgreSqlMigrateOnStart = configuration.GetValue("Prism:PostgreSql:MigrateOnStart", false)
         };
         configure?.Invoke(options);
 
@@ -73,6 +97,29 @@ public static class PrismServiceCollectionExtensions
         services.AddControlPlane();
 
         // 2. Concrete infrastructure, when configured, displacing those defaults.
+        if (!string.IsNullOrWhiteSpace(options.PostgreSqlConnectionString))
+        {
+            if (!string.IsNullOrWhiteSpace(options.SqlServerConnectionString))
+            {
+                throw new InvalidOperationException(
+                    "Both Prism:PostgreSql and Prism:SqlServer are configured. A host keeps its records in one database.");
+            }
+
+            // Registered first, so that it runs before the schema guard the stores register.
+            if (options.PostgreSqlMigrateOnStart)
+            {
+                string migrateWith = options.PostgreSqlConnectionString;
+                services.AddHostedService(_ => new PostgreSqlMigrateOnStart(migrateWith));
+            }
+
+            services.AddPostgreSqlStores(options.PostgreSqlConnectionString);
+
+            if (string.IsNullOrWhiteSpace(options.RedisConnectionString) && string.IsNullOrWhiteSpace(options.RabbitMqConnectionString))
+            {
+                services.AddPostgreSqlMessaging();
+            }
+        }
+
         if (!string.IsNullOrWhiteSpace(options.SqlServerConnectionString))
         {
             services.AddSqlServerStores(options.SqlServerConnectionString, options.EnsureDatabaseCreated);
@@ -93,6 +140,27 @@ public static class PrismServiceCollectionExtensions
             services.AddRabbitMqMessaging(options.RabbitMqConnectionString);
         }
 
+        // Models: the model node of a workflow document takes its client from Prism Gateway (FL-6). The
+        // gateway reads its connections, models, routes and prices from Prism:Gateway; with the section
+        // unset no gateway is registered, and a document with a model node stops the start with the fix.
+        if (options.UseGateway ?? configuration.GetSection("Prism:Gateway").Exists())
+        {
+            services.AddPrismGateway(configuration)
+                .AddOpenAI()
+                .AddAnthropic()
+                .AddModelProvider<Prism.Gateway.Providers.OpenAI.OpenAICompatibleModelProvider>()
+                .AddOllama();
+        }
+
         return host;
     }
+}
+
+/// <summary>Applies the PostgreSQL schema's migrations when the host starts.</summary>
+internal sealed class PostgreSqlMigrateOnStart(string connectionString) : IHostedService
+{
+    public async Task StartAsync(CancellationToken cancellationToken)
+        => await new WorkflowMigrator(connectionString).MigrateAsync(cancellationToken).ConfigureAwait(false);
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 }

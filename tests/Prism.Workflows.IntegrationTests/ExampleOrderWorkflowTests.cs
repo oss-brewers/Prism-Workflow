@@ -1,7 +1,6 @@
 using System.Net.Http.Json;
 using System.Text.Json;
 using Prism.Workflows.Abstractions;
-using Prism.Workflows.Service.Infrastructure.Auditing;
 using Prism.Workflows.Service.Workflows.ExampleOrder;
 using FluentAssertions;
 using Xunit;
@@ -175,8 +174,10 @@ public class ExampleOrderWorkflowTests : IClassFixture<HostFixture>
         await _fixture.WaitForStatusAsync(instanceId, InstanceStatus.Completed);
 
         var store = _fixture.Resolve<IAuditRecordStore>();
-        store.Should().BeOfType<SqliteAuditRecordStore>(
-            "the host displaces the framework's in-memory default");
+        // The host keeps audit records wherever its configured store package keeps everything else;
+        // with no database configured, that is the framework's store, and no SQLite file is created.
+        store.Should().BeOfType<Prism.Workflows.Persistence.InMemoryAuditRecordStore>(
+            "the host registers no audit store of its own; the configured store package supplies it");
 
         // Read straight from the store rather than through the API: the record outlives the request
         // that produced it, which is the whole point of substituting a durable store.

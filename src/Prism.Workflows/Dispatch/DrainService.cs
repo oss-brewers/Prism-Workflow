@@ -59,6 +59,11 @@ public sealed class DrainService : IHostedService
         _logger.LogInformation("Drain: stopping lease claims.");
         _dispatcher.StopClaiming();
 
+        // Each run stops at its next superstep boundary and parks claimable, so the grace period is
+        // spent finishing supersteps, not starting new ones.
+        int yielding = _dispatcher.RequestYieldAll();
+        _logger.LogInformation("Drain: asked {Count} run(s) to yield at their next superstep boundary.", yielding);
+
         using var grace = new CancellationTokenSource(_options.Drain.Grace);
 
         try

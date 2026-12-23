@@ -103,6 +103,8 @@ public sealed class DomainEventDispatcher : BackgroundService
     /// </summary>
     internal async Task LoadTriggersAsync(CancellationToken cancellationToken)
     {
+        // Triggers are the host's, not a tenant's.
+        using IDisposable scope = TenantScope.BeginSystem("domain events: triggers");
         foreach (WorkflowDescriptor descriptor in _registry.All)
         {
             if (descriptor.Definition is not IDomainEventTriggeredWorkflow triggered)
@@ -143,6 +145,9 @@ public sealed class DomainEventDispatcher : BackgroundService
 
         DomainEventMessage message = delivery.Message;
 
+        // Matching reads the host's triggers beside the tenant's waits; what a match starts or wakes
+        // then runs in the tenant's own scope.
+        using IDisposable scope = TenantScope.BeginSystem("domain events: delivery");
         IReadOnlyList<DomainEventSubscription> matches =
             await _subscriptions.MatchAsync(message, cancellationToken).ConfigureAwait(false);
 
@@ -370,6 +375,7 @@ public sealed class DomainEventWaitSweeper : BackgroundService
     /// <summary>One sweep. Public so tests can drive it deterministically.</summary>
     public async Task<int> SweepAsync(CancellationToken cancellationToken)
     {
+        using IDisposable scope = TenantScope.BeginSystem("domain events: wait expiry");
         IReadOnlyList<DomainEventSubscription> expired = await _subscriptions
             .ClaimExpiredAsync(_clock.GetUtcNow(), 100, cancellationToken).ConfigureAwait(false);
 

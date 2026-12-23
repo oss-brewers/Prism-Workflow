@@ -41,6 +41,13 @@ public interface ICacheStore
         Func<CancellationToken, ValueTask<T>> factory,
         TimeSpan? ttl,
         CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Removes every entry written in the scope of one tenant (see <see cref="TenantScope"/>). Returns the
+    /// number removed. A default member: a cache that does not record the tenant of an entry says so.
+    /// </summary>
+    ValueTask<int> RemoveForTenantAsync(string tenantId, CancellationToken cancellationToken)
+        => throw Erasure.NotSupported(this);
 }
 
 /// <summary>

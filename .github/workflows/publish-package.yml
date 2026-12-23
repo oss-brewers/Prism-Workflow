@@ -55,7 +55,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
       - name: Resolve version
         id: version
@@ -70,6 +70,12 @@ jobs:
           fi
           echo "value=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Publishing the PrismAI.Workflow packages ${VERSION}"
+
+      # Prism Gateway's packages, until they are published: packed from ../Prism-Gateway, which
+      # this job needs beside this folder (the suite repository's layout).
+      - name: Prism Gateway packages
+        shell: pwsh
+        run: ./build/gateway-feed.ps1
 
       - name: Restore
         run: dotnet restore

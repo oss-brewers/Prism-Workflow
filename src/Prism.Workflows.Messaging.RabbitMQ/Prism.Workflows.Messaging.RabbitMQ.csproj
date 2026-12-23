@@ -49,7 +49,5 @@
          deployment, which is the whole thing this split exists to prevent. -->
     <ProjectReference Include="../Prism.Workflows/Prism.Workflows.csproj" />
     <PackageReference Include="RabbitMQ.Client" Version="7.2.2" />
-    <PackageReference Include="Microsoft.Extensions.DependencyInjection.Abstractions" Version="$(MicrosoftExtensionsVersion)" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="$(MicrosoftExtensionsVersion)" />
   </ItemGroup>
 </Project>

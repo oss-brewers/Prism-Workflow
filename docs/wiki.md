@@ -1,6 +1,6 @@
 # Prism Workflow Wiki
 
-Prism Workflow is a .NET 10 workflow runtime and HTTP host built on Microsoft Agent Framework workflows. It turns a graph-based workflow definition into a managed workflow instance with a lifecycle, ownership, retries, checkpoints, approvals, events, logs, and operator controls.
+Prism Workflow is a .NET 11 workflow runtime and HTTP host built on Microsoft Agent Framework workflows. It turns a graph-based workflow definition into a managed workflow instance with a lifecycle, ownership, retries, checkpoints, approvals, events, logs, and operator controls.
 
 This page is the repository-level technical wiki. It documents the implementation in this repository. The product and technical design documents in this directory describe the broader target architecture; where the target and current implementation differ, this page calls out the difference.
 
@@ -46,7 +46,7 @@ This page is the repository-level technical wiki. It documents the implementatio
 
 | Concern | Current behavior |
 | --- | --- |
-| Runtime | .NET 10 / ASP.NET Core minimal API |
+| Runtime | .NET 11 / ASP.NET Core minimal API |
 | Workflow engine | `Microsoft.Agents.AI.Workflows` |
 | Workflow registration | Dependency injection through `AddWorkflow<T>()` or `AddWorkflow(IWorkflowDefinition)`, or resolved at run time from an `IWorkflowDefinitionSource` (see [Embedding Prism Workflow](#embedding-prism-workflow)) |
 | Persistence | In-memory stores by default; SQL Server stores in `Prism.Workflows.Stores.SqlServer`; every store held to the contracts in `Prism.Workflows.Testing` |
@@ -62,7 +62,7 @@ This page is the repository-level technical wiki. It documents the implementatio
 | Store contract | `src/Prism.Workflows.Testing`: one runnable contract per store interface, with no test-framework dependency, so any provider can prove its stores |
 | Service host | `src/Prism.Workflows.Service` — control-plane UI, the SQLite audit-record store, and startup wiring that selects the adapters |
 | Packages | `PrismAI.Workflow` and `PrismAI.Workflow.Testing` on nuget.org |
-| Container | Multi-stage .NET 10 image listening on port 8080 |
+| Container | Multi-stage .NET 11 image listening on port 8080 |
 | Image publishing | GitHub Actions publishes `ghcr.io/oss-brewers/prism-workflow` |
 
 ## Current implementation status
@@ -243,7 +243,7 @@ then register their definitions in the application host.
 
 ### Prerequisites
 
-- .NET 10 SDK
+- .NET 11 SDK
 - Access to the package feeds configured in `nuget.config`
 - Docker Desktop for container work
 
@@ -439,7 +439,7 @@ are wanted — a raw node gets none of them.
 | `TransformExecutor<TIn, TOut>` | `(id, Func<TIn, TOut>)` | Pure mapping |
 | `DelegateExecutor<TIn, TOut>` | `(id, handler)` | General-purpose async work |
 | `ApiCallExecutor` | `(id, ApiCallOptions, clientFactory)` | Templated HTTP call with egress control and idempotency key |
-| `LlmExecutor` | `(id, LlmOptions, clientResolver, pricing?)` | Chat model call with structured output, streaming and cost |
+| `LlmExecutor` | `(id, LlmOptions, IModelGateway)` | Chat model call through Prism Gateway, with structured output, streaming, and the gateway's usage and cost. `(id, LlmOptions, clientResolver, pricing?)` is obsolete |
 | `DelayExecutor` | `(id, TimeSpan, ITimerService)` | Durable delay — checkpoints and halts rather than blocking |
 | `HumanApprovalExecutor<T>` | `(id)` | Approval as an explicit node rather than node configuration |
 | `FanInExecutor<TItem, TOut>` | `(id, aggregate)` | Aggregates a fan-in barrier's inputs |
@@ -897,7 +897,7 @@ string in `when`, `set` or `correlationKey` is PrEx directly — no field accept
 | --- | --- | --- |
 | `transform` | `TransformExecutor` | The `set` map merged into `data` (or replacing it) |
 | `http` | `ApiCallExecutor` | `{ status, body }` |
-| `llm` | `LlmExecutor` | `{ text, value, model, inputTokens, outputTokens, costUsd, finishReason, elapsedMs }` |
+| `llm` | `LlmExecutor` | `{ text, value, model, inputTokens, outputTokens, costUsd, cost, currency, finishReason, elapsedMs }` |
 | `delay` | `DelayExecutor` | Unchanged — a delay is about *when*, not *what* |
 | `approval` | `HumanApprovalExecutor` | Unchanged; the node exists to be the place a human decides |
 | `publish` | `PublishDomainEventExecutor` | Unchanged; publishing is a side effect on the way past |
@@ -1097,7 +1097,7 @@ if (Runtime.Audit is { } audit)
 **3. Storage stays generic.** `IAuditRecordStore` holds a root row and a stream of entries whose
 section kind is a string and whose payload is opaque JSON. A new workflow with a completely different
 record needs no schema change. The framework default is `InMemoryAuditRecordStore`;
-`Prism.Workflows.Service` displaces it with a SQLite-backed store under `Prism:AuditRecords`.
+a store package displaces it with a store in its own database (`AddPostgreSqlStores`, `AddSqlServerStores`).
 
 Guarantees the recorder makes:
 
@@ -1275,7 +1275,7 @@ A sourced definition is also refused if it declares an invalid notification name
 
 **Tenant-private definitions.** Setting `ResolvedWorkflow.TenantId` makes a definition private to that tenant. The registry holds it apart from the shared definition and from every other tenant's. It never returns it for a lookup made on behalf of another tenant: to that caller there is no such workflow, so a start returns 404 just as it would for an unknown name. The owner is carried on `WorkflowDescriptor.TenantId`. Operator paths acting for the all-tenants scope (`0`) can resolve a private definition, for example to set a host-wide gate policy on it. A lookup that names no tenant sees shared definitions only.
 
-**What is held.** Each replica holds up to `WorkflowHost:Registry:ResolvedCapacity` sourced definitions (default 1,024), least recently used first out. Dropping one is harmless: a run in progress keeps its descriptor, and the next lookup asks the source again. A lookup with no version goes to the source every time, because only the source knows when "current" moves; the version it names is then served from what is held, so one version is one object. Concurrent first lookups for one workflow share a single trip to the source, so a burst of starts compiles a new graph once. A caller that cancels its own wait does not cancel the lookup for the others. A failure is never held: the next lookup asks again.
+**What is held.** Each replica holds up to `Prism:Workflow:Registry:ResolvedCapacity` sourced definitions (default 1,024), least recently used first out. Dropping one is harmless: a run in progress keeps its descriptor, and the next lookup asks the source again. A lookup with no version goes to the source every time, because only the source knows when "current" moves; the version it names is then served from what is held, so one version is one object. Concurrent first lookups for one workflow share a single trip to the source, so a burst of starts compiles a new graph once. A caller that cancels its own wait does not cancel the lookup for the others. A failure is never held: the next lookup asks again.
 
 `IWorkflowRegistry.Invalidate(name, version, tenantId)` forgets held definitions on this replica: one version, one tenant's (`0` means the shared ones), or every one for a name. It exists for a host that withdraws a draft, not as a way to change a published version.
 
@@ -1764,16 +1764,20 @@ An `LlmExecutor` emits one `llm.completed` per invocation — a model call is on
 
 ```
 event: llm.completed
-data: {"executorId":"classify","model":"claude-sonnet-5","promptVersion":"v3",
-       "inputTokens":1840,"outputTokens":212,"costUsd":0.0084,
+data: {"executorId":"classify","model":"anthropic/claude-sonnet-5","promptVersion":"v3",
+       "inputTokens":1840,"outputTokens":212,"costUsd":0.0084,"cost":0.0084,"currency":"USD",
+       "usageSource":"gateway","cachedInputTokens":0,"reasoningTokens":0,"priceVersion":"2026-12",
+       "gatewayAttempts":1,"failedOver":null,
        "elapsedMs":1240,"finishReason":"Stop","attempt":1,"streamed":false}
 ```
 
 Turn it off for a node with `LlmOptions.EmitCompletion = false`. The prompt and the response text are deliberately absent: they already travel the executor's input/output path where redaction applies, and repeating them here would put model output on a stream a UI reads.
 
-The same numbers go to `ILogStore` as a per-instance usage entry and to OpenTelemetry as metrics, where `LlmDriftMiddleware` compares them against a rolling baseline. Cost is one of the drift signals, and it catches what token counts alone miss — a provider routing to a pricier model, or a prompt that has quietly grown.
+The same numbers go to `ILogStore` as a per-instance usage entry. The token counts and the cost are Prism Gateway's (`usageSource: "gateway"`): the node asks `IModelGateway` for a client for each call, with the instance's tenant, the feature `workflow.node`, and the run, the instance (`ResourceId` and the extra tag `workflow.instance`), the node, the workflow and its version as tags, so the gateway's usage ledger holds the call under its instance. A model the gateway has no price for reports `cost: null`, never zero. `costUsd` is the gateway's cost when it prices in US dollars.
 
-Cost needs a price table (see [Configuration](#configuration)). An unpriced model reports `null`, never zero, and unpriced samples are excluded from the cost baseline rather than counted: a zero would average in as a real observation and make a genuine rise afterwards look smaller than it is.
+A document's `model` is a model reference `connection/model`, or the name of a gateway route when it has no slash. A refusal of the gateway fails the node with the gateway's code: a refusal it marks retryable is retried, any other dead-stops, and a spent quota (`quota.exceeded`) dead-stops, with the code in the terminal reason.
+
+The node's own price table and the drift middleware are frozen (see [Configuration](#configuration)): the table is read only on the obsolete resolver path, and the drift middleware is off unless `Drift:Enabled` is set. Both are removed in 2.0.0.
 
 ## Event broker and event-driven workflows
 
@@ -2090,6 +2094,7 @@ Configuration is bound from the `WorkflowHost` section. Defaults are defined in 
       "BodyFieldAllowList": []
     },
     "Drift": {
+      "Enabled": false,
       "BaselineWindowDays": 7,
       "MinSamples": 200,
       "EmbeddingSampleRate": 0.05,
@@ -2111,21 +2116,18 @@ Configuration is bound from the `WorkflowHost` section. Defaults are defined in 
 
 ### Host-supplied sections
 
-`WorkflowHost` is the framework's own section. `Prism.Workflows.Service` reads further sections that
-select the concrete infrastructure it substitutes for the in-memory defaults:
+`Prism:Workflow` is the framework's own section (`WorkflowHost` is still read for one major version).
+`Prism.Workflows.Service` reads further sections that select the concrete infrastructure it substitutes
+for the in-memory defaults, and Prism Gateway's own section for the model node:
 
 ```json
 {
   "Prism": {
-    "AuditRecords": { "ConnectionString": "Data Source=./data/prism-audit.db" },
+    "PostgreSql": { "ConnectionString": "", "MigrateOnStart": false },
     "SqlServer": { "ConnectionString": "", "EnsureDatabaseCreated": false },
     "Redis": { "ConnectionString": "", "MaxStreamLength": 10000, "MaxBrokerStreamLength": 100000 },
     "RabbitMq": { "ConnectionString": "" },
-    "Llm": {
-      "Pricing": {
-        "claude-sonnet-5": { "InputPerMillion": 3.00, "OutputPerMillion": 15.00 }
-      }
-    }
+    "Gateway": { }
   }
 }
 ```
@@ -2138,16 +2140,20 @@ place of Redis Streams; the Redis event bus, which is a separate concern, is una
 Redis and RabbitMQ therefore gives you Redis for SSE fan-out and RabbitMQ for domain messages, which
 is a legitimate deployment rather than a misconfiguration.
 
-`Prism:Llm:Pricing` is what turns token counts into cost on `llm.completed` and into a drift signal.
-A model with no entry reports `null` rather than zero — "we do not know" and "it was free" are
-different facts, and conflating them would drag the cost baseline down and mask a later rise.
+`Prism:Gateway` is Prism Gateway's section: its connections, models, routes, prices and quotas, read by the
+gateway itself (see Prism Gateway's documentation). When it is configured the reference host registers the
+gateway with its OpenAI, Anthropic, OpenAI-compatible and Ollama providers, and the model node takes its
+client from it. With no gateway, no `IChatClientResolver` and no `IChatClient` registered, a workflow
+document with a model node stops the start with the fix in the message.
 
-`Prism:AuditRecords:ConnectionString` backs the generic audit-record store with SQLite and defaults
-to `Data Source=./data/prism-audit.db`; the directory is created at startup and the migrations are
-applied by a hosted service. The connection string is resolved from `IOptions` inside the context
-factory rather than read at registration time, so a test host's configuration override actually
-applies — reading it at wire time silently binds every host to the deployed database file. Remove the
-`AddSqliteAuditRecords` call to keep the framework's in-memory default.
+`Prism:Workflow:Llm:Pricing` (formerly `Prism:Llm:Pricing`) is obsolete: Prism Gateway prices model calls.
+It receives no new entry, is read only on the obsolete resolver path, logs a warning at start-up, and is
+removed in 2.0.0.
+
+Audit records live in the configured database with everything else: `Prism:PostgreSql:ConnectionString`
+(with `Prism:PostgreSql:MigrateOnStart` for a host that applies its own migrations) or
+`Prism:SqlServer:ConnectionString`. With neither, the reference host keeps them in memory. It no longer
+writes a SQLite file.
 
 ### Important production settings
 
@@ -2215,7 +2221,7 @@ Built-in middleware provides:
 
 - OpenTelemetry workflow and executor instrumentation.
 - Request/response logging with body sampling and redaction.
-- LLM drift monitoring through a baseline store and alert sink.
+- LLM drift monitoring through a baseline store and alert sink: frozen, off unless `Drift:Enabled` is set, and removed in 2.0.0. Model usage and cost are Prism Gateway's.
 
 Use instance events for business progress and state transitions; use logs and traces for diagnostic detail. The event sequence is the durable consumer cursor, not a replacement for metrics.
 
@@ -2256,8 +2262,8 @@ dotnet pack src/Prism.Workflows.Testing -c Release -o artifacts
 
 The root `Dockerfile` is a multi-stage build:
 
-1. Restore and publish `src/Prism.Workflows.Service/Prism.Workflows.Service.csproj` with the .NET 10 SDK image.
-2. Copy the publish output into the .NET 10 ASP.NET runtime image.
+1. Restore and publish `src/Prism.Workflows.Service/Prism.Workflows.Service.csproj` with the .NET 11 SDK image.
+2. Copy the publish output into the .NET 11 ASP.NET runtime image.
 3. Listen on port 8080 and run `Prism.Workflows.Service.dll`.
 
 Build and run locally:
@@ -2379,9 +2385,8 @@ Implement the store interfaces used by `AddWorkflowHost`, including instance, ev
 
 Implement `IAuditRecordStore` when records must outlive the process or be queried outside the host.
 Keep the payload opaque — the value of the contract is that a new workflow with a different record
-shape needs no schema change. `Prism.Workflows.Service/Infrastructure/Auditing` is a worked example: an EF
-Core SQLite store with a unique index on `(InstanceId, SectionKind, Key)`, registered through
-`AddSqliteAuditRecords()`, which removes the framework's in-memory registration rather than racing it.
+shape needs no schema change. The PostgreSQL and SQL Server packages are worked examples; run
+`AuditRecordStoreContract` and the erasure contract of `PrismAI.Workflow.Testing` against your own.
 
 ### Custom executors
 
@@ -2449,7 +2454,7 @@ The in-memory stores make local development and deterministic tests straightforw
 
 ### Docker publish fails with a C# preview feature error
 
-Use the repository's .NET 10 SDK image and build from the root. The API project and its project references must be copied into the Docker build context. Preview-only syntax should not be introduced into code compiled by the .NET 10 image.
+Use the repository's .NET 11 SDK image and build from the root. The API project and its project references must be copied into the Docker build context. Preview-only syntax should not be introduced into code compiled by the .NET 11 image.
 
 ### `dotnet test --no-build` cannot find a DLL
 
@@ -2510,9 +2515,9 @@ No, and there is no setting that does it. `StreamEvents` switches the live strea
 
 Also confirm `LlmOptions.StreamDeltas` is set on that node — it defaults to `false`, so no deltas are produced at all unless the definition asked for them.
 
-### `llm.completed` reports `costUsd: null`
+### `llm.completed` reports `cost: null`
 
-The model has no entry under `Prism:Llm:Pricing`. Cost is reported as absent rather than zero on purpose, and unpriced samples are excluded from the cost drift baseline, so an unpriced period cannot make a later rise look smaller than it is. Add the model's per-million rates to start pricing it.
+Prism Gateway has no price for the model, or (on the obsolete resolver path) the model has no entry under `Prism:Workflow:Llm:Pricing`. Cost is reported as absent rather than zero on purpose. Give the model a price in the gateway's configuration. `costUsd` is also null when the gateway prices in another currency: read `cost` and `currency`.
 
 ### Expected events are missing from the stream
 
@@ -2535,7 +2540,7 @@ storage problem surfaces, not the response.
 
 ### An outbound call is blocked
 
-Check the URL scheme, whether the target resolves to an internal address, and whether the hostname matches `WorkflowHost:Egress:AllowedHosts`. Keep `Egress:Enforce=true` unless this is a controlled local test.
+Check the URL scheme, whether the target resolves to an internal address, and whether the hostname matches `Prism:Workflow:Egress:AllowedHosts`. Keep `Egress:Enforce=true` unless this is a controlled local test.
 
 ## Appendix: worked examples
 

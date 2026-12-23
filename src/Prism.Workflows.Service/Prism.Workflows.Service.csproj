@@ -20,11 +20,18 @@
     <!-- Storage is an adapter too, selected the same way: unused unless its connection string is set. -->
     <ProjectReference Include="../Prism.Workflows.Stores.SqlServer/Prism.Workflows.Stores.SqlServer.csproj" />
 
-    <!-- The audit-record store stays here: it is SQLite with its own migrations, not a SQL Server store. -->
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Sqlite" Version="10.0.15" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.15">
-      <PrivateAssets>all</PrivateAssets>
-      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
-    </PackageReference>
+    <!-- The suite's database: the stores, audit records included, and the messaging over it. -->
+    <ProjectReference Include="../Prism.Workflows.Stores.PostgreSql/Prism.Workflows.Stores.PostgreSql.csproj" />
+    <ProjectReference Include="../Prism.Workflows.Messaging.PostgreSql/Prism.Workflows.Messaging.PostgreSql.csproj" />
+
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The model node's client: Prism Gateway's engine and its providers, registered when Prism:Gateway is
+         configured (FL-6). The library references the gateway's abstractions only. -->
+    <PackageReference Include="PrismAI.Gateway" Version="$(PrismGatewayVersion)" />
+    <PackageReference Include="PrismAI.Gateway.Providers.OpenAI" Version="$(PrismGatewayVersion)" />
+    <PackageReference Include="PrismAI.Gateway.Providers.Anthropic" Version="$(PrismGatewayVersion)" />
+    <PackageReference Include="PrismAI.Gateway.Providers.Ollama" Version="$(PrismGatewayVersion)" />
   </ItemGroup>
 </Project>

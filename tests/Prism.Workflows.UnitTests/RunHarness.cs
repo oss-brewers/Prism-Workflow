@@ -23,6 +23,8 @@ internal sealed class RunHarness
     public InMemoryAuditStore Audit { get; } = new();
     public IExternalRequestStore Requests { get; }
     public OverflowCheckpointStore Checkpoints { get; }
+    public InMemoryGatePolicyStore GatePolicies { get; } = new();
+    public WorkflowHostOptions Options { get; } = new();
 
     public RunHarness(IExternalRequestStore? requests = null)
     {
@@ -66,6 +68,13 @@ internal sealed class RunHarness
         /// <summary>Claims the instance as a dispatcher would and runs it until it rests.</summary>
         public async Task<RunOutcome> RunAsync(string instanceId, CancellationToken cancellationToken = default)
         {
+            (WorkflowRunner runner, WorkflowInstance claimed) = await PrepareAsync(instanceId);
+            return await runner.RunAsync(claimed, cancellationToken);
+        }
+
+        /// <summary>Claims the instance as a dispatcher would and builds its runner, without running it.</summary>
+        public async Task<(WorkflowRunner Runner, WorkflowInstance Claimed)> PrepareAsync(string instanceId)
+        {
             await stores.Instances.UpdateAsync(instanceId, m =>
             {
                 m.Status = InstanceStatus.Running;
@@ -85,10 +94,12 @@ internal sealed class RunHarness
                 Approvals = stores.Approvals,
                 ApprovalService = Approvals,
                 ExternalRequests = stores.Requests,
-                Clock = stores.Clock
+                GatePolicies = stores.GatePolicies,
+                Clock = stores.Clock,
+                Options = stores.Options
             });
 
-            return await runner.RunAsync(claimed, cancellationToken);
+            return (runner, claimed);
         }
     }
 }

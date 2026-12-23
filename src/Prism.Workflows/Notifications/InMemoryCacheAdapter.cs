@@ -52,7 +52,7 @@ public sealed class InMemoryCacheStore : ICacheStore
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
 
-        if (!_entries.TryGetValue(key, out Entry? entry))
+        if (!_entries.TryGetValue(key, out Entry? entry) || !Visible(entry))
         {
             return ValueTask.FromResult<T?>(default);
         }
@@ -70,12 +70,26 @@ public sealed class InMemoryCacheStore : ICacheStore
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
 
-        _entries[key] = new Entry(value, ttl is { } t ? _clock.GetUtcNow() + t : null);
+        if (_entries.TryGetValue(key, out Entry? existing) && !Visible(existing))
+        {
+            throw new InvalidOperationException($"Cache key '{key}' belongs to another tenant.");
+        }
+
+        _entries[key] = new Entry(value, ttl is { } t ? _clock.GetUtcNow() + t : null, TenantScope.CurrentTenant);
         return ValueTask.CompletedTask;
     }
 
+    public ValueTask<int> RemoveForTenantAsync(string tenantId, CancellationToken cancellationToken)
+        => ValueTask.FromResult(_entries
+            .Where(e => string.Equals(e.Value.TenantId, tenantId, StringComparison.Ordinal) && TenantScope.Permits(tenantId))
+            .ToArray()
+            .Count(e => _entries.TryRemove(e.Key, out _)));
+
     public ValueTask<bool> RemoveAsync(string key, CancellationToken cancellationToken)
-        => ValueTask.FromResult(_entries.TryRemove(key, out _));
+        => ValueTask.FromResult(_entries.TryGetValue(key, out Entry? entry) && Visible(entry) && _entries.TryRemove(key, out _));
+
+    /// <summary>An entry written outside a tenant's scope is shared; one written inside it is that tenant's.</summary>
+    private static bool Visible(Entry entry) => entry.TenantId is null || TenantScope.Permits(entry.TenantId);
 
     public async ValueTask<T> GetOrCreateAsync<T>(
         string key,
@@ -95,5 +109,5 @@ public sealed class InMemoryCacheStore : ICacheStore
         return created;
     }
 
-    private sealed record Entry(object? Value, DateTimeOffset? ExpiresAt);
+    private sealed record Entry(object? Value, DateTimeOffset? ExpiresAt, string? TenantId);
 }
