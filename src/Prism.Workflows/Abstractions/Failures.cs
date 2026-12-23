@@ -129,6 +129,13 @@ public sealed class DefaultFailureClassifier : IFailureClassifier
             LlmRateLimitException => FailureDisposition.Retry,
             LlmOverloadedException => FailureDisposition.Retry,
 
+            // Prism Gateway has already retried what it could. A spent quota is refused until the
+            // next period, which no backoff of a run reaches, so it stops with the gateway's code
+            // rather than using up the run's attempts; an operator restarts it once the quota allows.
+            Prism.Gateway.QuotaExceededException => FailureDisposition.DeadStop,
+            Prism.Gateway.ModelException { Retryable: true } => FailureDisposition.Retry,
+            Prism.Gateway.ModelException => FailureDisposition.DeadStop,
+
             // Order matters: the retryable status codes must be tested before the 4xx catch-all.
             ApiCallFailureException { StatusCode: 408 or 429 } => FailureDisposition.Retry,
             ApiCallFailureException { StatusCode: >= 500 } => FailureDisposition.Retry,

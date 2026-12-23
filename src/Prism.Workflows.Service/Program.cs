@@ -1,7 +1,6 @@
 using Prism.Workflows.Api;
 using Prism.Workflows.Dsl.Hosting;
 using Prism.Workflows.Service.ControlPlane;
-using Prism.Workflows.Service.Infrastructure.Auditing;
 using Prism.Workflows.Core;
 using Prism.Workflows.Service;
 using Prism.Workflows.Service.Workflows.ExampleOrder;
@@ -24,9 +23,8 @@ builder.Services
     // AddDslWorkflowsFromDirectory(...) alongside the compiled registrations above.
     .UseDsl();
 
-// Durable, workflow-agnostic storage for the audit records that workflow definitions declare.
-// Displaces the framework's in-memory default.
-builder.Services.AddSqliteAuditRecords(builder.Configuration);
+// Audit records live in the configured database, with everything else the host writes (plan FL-8):
+// the store package registered by AddPrism supplies IAuditRecordStore. No file of its own.
 
 WebApplication app = builder.Build();
 
@@ -36,7 +34,17 @@ app.UseStatusCodePages();
 app.UseStaticFiles();
 app.UseRouting();
 
-app.MapWorkflowApi();
+// The routes need the host's authorisation policy, named in configuration. A development host with
+// none configured maps them anonymously and lets X-Tenant-Id choose the tenant; anywhere else, a
+// missing policy stops the host at start-up rather than exposing every tenant's instances.
+string? apiPolicy = builder.Configuration["Prism:Workflow:Api:AuthorizationPolicy"];
+bool anonymous = apiPolicy is null
+    && (app.Environment.IsDevelopment() || builder.Configuration.GetValue("Prism:Workflow:Api:AllowAnonymous", false));
+app.MapWorkflowApi(WorkflowApiGroups.All, apiPolicy, api =>
+{
+    api.AllowAnonymous = anonymous;
+    api.AllowTenantHeader = anonymous || builder.Configuration.GetValue("Prism:Workflow:Api:AllowTenantHeader", false);
+});
 app.MapDslApi();
 app.MapControlPlane("/control");
 app.MapGet("/health/live", () => Results.Ok(new { status = "live" }));

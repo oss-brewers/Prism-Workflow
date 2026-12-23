@@ -1,4 +1,5 @@
 using Prism.Workflows.Abstractions;
+using Prism.Workflows.Api;
 using Prism.Workflows.Core;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -7,37 +8,47 @@ using Microsoft.Extensions.Options;
 namespace Prism.Workflows.Dispatch;
 
 /// <summary>
-/// Background service that prunes old data according to the retention policy (§14 configuration).
-/// Runs once daily and deletes:
-/// <list type="bullet">
-///   <item>Terminal instances older than <c>RetentionOptions.InstanceDays</c> (default 90)</item>
-///   <item>Checkpoints older than <c>RetentionOptions.CheckpointDays</c> (default 7) for completed instances</item>
-///   <item>Audit entries older than <c>RetentionOptions.AuditDays</c> (default 365)</item>
-/// </list>
-///
-/// Partition-aware: on SQL Server with month-partitioned event tables (§17 risk mitigation for 5B rows),
-/// this uses partition-switch pruning when available. Falls back to batched deletes otherwise.
+/// Deletes what is past its retention period, and only what it reports: terminal instances older than
+/// <c>Retention:InstanceDays</c>, through <see cref="IInstanceEraser"/>, so that every store loses them
+/// together; and audit entries older than <c>Retention:AuditDays</c>.
 /// </summary>
+/// <remarks>
+/// <para>
+/// Off until a deployment sets its periods: a period left unset deletes nothing of its kind.
+/// </para>
+/// <para>
+/// Instances are read a page at a time and erased as they are read, so the next read finds the next
+/// ones; an instance that could not be erased is stepped over rather than read again, which is what
+/// lets a cycle end however many qualify. One replica at a time runs a cycle, under
+/// <see cref="IHostMutex"/>.
+/// </para>
+/// </remarks>
 public sealed class RetentionService : BackgroundService
 {
+    internal const string MutexName = "prism.workflow.retention";
+    private const int PageSize = 100;
+
     private readonly IInstanceStore _instances;
-    private readonly IEventStore _events;
     private readonly IAuditStore _audit;
+    private readonly IInstanceEraser _eraser;
+    private readonly IHostMutex _mutex;
     private readonly WorkflowHostOptions _options;
     private readonly ILogger<RetentionService> _logger;
     private readonly TimeProvider _clock;
 
     public RetentionService(
         IInstanceStore instances,
-        IEventStore events,
         IAuditStore audit,
+        IInstanceEraser eraser,
+        IHostMutex mutex,
         IOptions<WorkflowHostOptions> options,
         ILogger<RetentionService> logger,
         TimeProvider? clock = null)
     {
         _instances = instances;
-        _events = events;
         _audit = audit;
+        _eraser = eraser;
+        _mutex = mutex;
         _options = options.Value;
         _logger = logger;
         _clock = clock ?? TimeProvider.System;
@@ -45,6 +56,12 @@ public sealed class RetentionService : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        if (!_options.Retention.IsEnabled)
+        {
+            _logger.LogInformation("Retention is off: no retention period is set.");
+            return;
+        }
+
         // Stagger the first run by 1–5 minutes to avoid thundering-herd on multi-replica startup.
         await Task.Delay(TimeSpan.FromSeconds(Random.Shared.Next(60, 300)), _clock, stoppingToken).ConfigureAwait(false);
 
@@ -63,36 +80,42 @@ public sealed class RetentionService : BackgroundService
                 _logger.LogError(ex, "Retention sweep failed; will retry next cycle.");
             }
 
-            // Run once daily.
-            await Task.Delay(TimeSpan.FromHours(24), _clock, stoppingToken).ConfigureAwait(false);
+            await Task.Delay(_options.Retention.Interval, _clock, stoppingToken).ConfigureAwait(false);
         }
     }
 
-    internal async Task RunRetentionCycleAsync(CancellationToken cancellationToken)
+    /// <summary>One cycle. Returns what it deleted, or null when another replica is running one.</summary>
+    internal async Task<RetentionCycleResult?> RunRetentionCycleAsync(CancellationToken cancellationToken)
     {
+        await using IAsyncDisposable? held = await _mutex.TryAcquireAsync(MutexName, cancellationToken).ConfigureAwait(false);
+        if (held is null)
+        {
+            _logger.LogDebug("Retention: another replica is running a cycle.");
+            return null;
+        }
+
+        using IDisposable scope = TenantScope.BeginSystem("retention");
         DateTimeOffset now = _clock.GetUtcNow();
 
-        DateTimeOffset instanceCutoff = now.AddDays(-_options.Retention.InstanceDays);
-        DateTimeOffset checkpointCutoff = now.AddDays(-_options.Retention.CheckpointDays);
-        DateTimeOffset auditCutoff = now.AddDays(-_options.Retention.AuditDays);
+        int instancesPurged = _options.Retention.InstanceDays is { } instanceDays
+            ? await PurgeTerminalInstancesAsync(now.AddDays(-instanceDays), cancellationToken).ConfigureAwait(false)
+            : 0;
+
+        int auditPurged = _options.Retention.AuditDays is { } auditDays
+            ? await PurgeAuditAsync(now.AddDays(-auditDays), cancellationToken).ConfigureAwait(false)
+            : 0;
 
         _logger.LogInformation(
-            "Retention sweep: instances before {InstanceCutoff}, checkpoints before {CheckpointCutoff}, audit before {AuditCutoff}.",
-            instanceCutoff, checkpointCutoff, auditCutoff);
-
-        int instancesPurged = await PurgeTerminalInstancesAsync(instanceCutoff, cancellationToken).ConfigureAwait(false);
-        int auditPurged = await PurgeAuditAsync(auditCutoff, cancellationToken).ConfigureAwait(false);
-
-        _logger.LogInformation(
-            "Retention sweep complete: {Instances} instance(s), {Audit} audit entry(ies) purged.",
+            "Retention sweep complete: {Instances} instance(s) erased, {Audit} audit entry(ies) purged.",
             instancesPurged, auditPurged);
+
+        return new RetentionCycleResult(instancesPurged, auditPurged);
     }
 
     private async Task<int> PurgeTerminalInstancesAsync(DateTimeOffset cutoff, CancellationToken cancellationToken)
     {
-        // Query terminal instances older than the cutoff in batches.
-        int totalPurged = 0;
-        const int batchSize = 100;
+        int purged = 0;
+        int skipped = 0;
 
         while (!cancellationToken.IsCancellationRequested)
         {
@@ -100,7 +123,8 @@ public sealed class RetentionService : BackgroundService
             {
                 Statuses = [InstanceStatus.Completed, InstanceStatus.Failed, InstanceStatus.DeadStopped, InstanceStatus.Cancelled],
                 CreatedBefore = cutoff,
-                Limit = batchSize
+                Limit = PageSize,
+                Offset = skipped
             }, cancellationToken).ConfigureAwait(false);
 
             if (page.Items.Count == 0)
@@ -110,41 +134,58 @@ public sealed class RetentionService : BackgroundService
 
             foreach (WorkflowInstance instance in page.Items)
             {
-                // Transition to a "purged" state — but since the TDD doesn't define a purge status,
-                // we simply log and move on. In a real implementation with a SQL store, this would
-                // execute DELETE or partition-switch operations.
-                _logger.LogDebug("Would purge instance {InstanceId} (created {CreatedAt}).",
-                    instance.InstanceId, instance.CreatedAt);
-                totalPurged++;
+                // Ended long enough ago, not merely created long ago.
+                if ((instance.CompletedAt ?? instance.UpdatedAt) >= cutoff)
+                {
+                    skipped++;
+                    continue;
+                }
+
+                ErasureResult result = await _eraser
+                    .EraseInstanceAsync(instance.InstanceId, null, "system:retention", cancellationToken).ConfigureAwait(false);
+
+                if (result.IsSuccess)
+                {
+                    purged++;
+                }
+                else
+                {
+                    skipped++;
+                    _logger.LogWarning("Retention could not erase instance {InstanceId}: {Kind} {Detail}",
+                        instance.InstanceId, result.Kind, result.Detail);
+                }
             }
 
-            if (page.Items.Count < batchSize)
+            if (page.Items.Count < PageSize)
             {
                 break;
             }
         }
 
-        return totalPurged;
+        return purged;
     }
 
     private async Task<int> PurgeAuditAsync(DateTimeOffset cutoff, CancellationToken cancellationToken)
     {
-        // Query old audit entries. The IAuditStore interface exposes QueryAsync but not a DeleteAsync.
-        // The retention service logs what it would purge; the SQL implementation would run
-        // DELETE FROM AuditEntry WHERE OccurredAt < @cutoff in batches.
-        IReadOnlyList<AuditEntry> entries = await _audit
-            .QueryAsync(instanceId: null, limit: 100, cancellationToken).ConfigureAwait(false);
-
         int purged = 0;
-        foreach (AuditEntry entry in entries)
+        try
         {
-            if (entry.OccurredAt < cutoff)
+            int batch;
+            do
             {
-                _logger.LogDebug("Would purge audit entry {Action} from {OccurredAt}.", entry.Action, entry.OccurredAt);
-                purged++;
+                batch = await _audit.PurgeAsync(cutoff, 1000, cancellationToken).ConfigureAwait(false);
+                purged += batch;
             }
+            while (batch > 0 && !cancellationToken.IsCancellationRequested);
+        }
+        catch (NotSupportedException ex)
+        {
+            _logger.LogWarning(ex, "The audit store does not purge; audit retention is skipped.");
         }
 
         return purged;
     }
 }
+
+/// <summary>What one retention cycle deleted.</summary>
+public sealed record RetentionCycleResult(int InstancesErased, int AuditEntriesPurged);

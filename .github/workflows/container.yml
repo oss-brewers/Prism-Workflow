@@ -43,11 +43,19 @@ jobs:
             type=ref,event=tag
             type=sha,prefix=sha-
 
+      # Prism Gateway's packages, until they are published: packed from ../Prism-Gateway (the suite
+      # repository's layout) and given to the build as the named context the Dockerfile copies.
+      - name: Prism Gateway packages
+        shell: pwsh
+        run: ./build/gateway-feed.ps1
+
       - name: Build and push image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
+          build-contexts: |
+            gateway-feed=../Prism-Gateway/build/local-feed
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

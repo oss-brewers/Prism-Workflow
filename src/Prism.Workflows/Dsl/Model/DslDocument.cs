@@ -69,6 +69,13 @@ public sealed record DslGate
     public TimeSpan ExpiresAfter { get; init; } = TimeSpan.FromHours(24);
     public string OnExpiryAction { get; init; } = "deadStop";
     public IReadOnlyList<string> EscalateTo { get; init; } = [];
+
+    /// <summary>How much longer an escalated approval stays open; null extends it by <see cref="ExpiresAfter"/>.</summary>
+    public TimeSpan? EscalationWindow { get; init; }
+
+    /// <summary><c>deadStop</c> (the default) or <c>returnToNode</c>.</summary>
+    public string OnRejection { get; init; } = "deadStop";
+
     public bool AllowModification { get; init; }
     public bool RequireSegregationOfDuties { get; init; }
     public bool Locked { get; init; }

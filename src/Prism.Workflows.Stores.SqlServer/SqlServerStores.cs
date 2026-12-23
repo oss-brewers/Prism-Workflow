@@ -110,6 +110,8 @@ public sealed class SqlServerInstanceStore(IDbContextFactory<PrismDbContext> fac
             IdempotencyKey = request.IdempotencyKey,
             RerunOfInstanceId = request.RerunOfInstanceId,
             MaxAttempts = request.MaxAttempts,
+            InitiatorId = request.InitiatorId,
+            MaxLifetime = request.MaxLifetime,
             CreatedAt = now,
             UpdatedAt = now,
             Version = 1
@@ -189,12 +191,35 @@ public sealed class SqlServerInstanceStore(IDbContextFactory<PrismDbContext> fac
         return await SaveAsync(db, cancellationToken);
     }
 
-    public async ValueTask<IReadOnlyList<WorkflowInstance>> ClaimAsync(string replicaId, int max, TimeSpan leaseDuration, DateTimeOffset now, CancellationToken cancellationToken)
+    public ValueTask<IReadOnlyList<WorkflowInstance>> ClaimAsync(string replicaId, int max, TimeSpan leaseDuration, DateTimeOffset now, CancellationToken cancellationToken)
+        => ClaimAsync(replicaId, max, leaseDuration, now, new InstanceClaimOptions(), cancellationToken);
+
+    public async ValueTask<IReadOnlyList<WorkflowInstance>> ClaimAsync(
+        string replicaId, int max, TimeSpan leaseDuration, DateTimeOffset now, InstanceClaimOptions options, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(options);
         if (max <= 0) return [];
 
         await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
         await using IDbContextTransaction transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+
+        // A claim with a limit for each tenant counts the running instances and then takes more; two
+        // replicas doing that at once could both take a tenant's last place, so such claims are serialised.
+        int? limit = options.MaxConcurrentPerTenant;
+        Dictionary<string, int>? running = null;
+        if (limit is not null)
+        {
+            await db.Database.ExecuteSqlAsync(
+                $"EXEC sp_getapplock @Resource = N'prism.workflow.claim', @LockMode = 'Exclusive', @LockOwner = 'Transaction'", cancellationToken);
+            running = (await db.Instances.AsNoTracking()
+                    .Where(x => x.Status == (int)InstanceStatus.Running && x.LeaseExpiresAt > now)
+                    .GroupBy(x => x.TenantId)
+                    .Select(g => new { g.Key, Count = g.Count() })
+                    .ToListAsync(cancellationToken))
+                .ToDictionary(x => x.Key, x => x.Count, StringComparer.Ordinal);
+        }
+
+        int scan = limit is null ? max : Math.Max(max * 10, 100);
 
         // UPDLOCK holds the candidates until commit and READPAST steps over rows another claimer
         // already holds, so concurrent claimers each take a disjoint set. Reading candidates
@@ -202,17 +227,32 @@ public sealed class SqlServerInstanceStore(IDbContextFactory<PrismDbContext> fac
         // losers' whole batch failed on the rowversion check. Parked states are not candidates: an
         // approval or a timer moves them to Dispatchable first.
         List<InstanceRow> rows = await db.Instances.FromSql($"""
-            SELECT TOP ({max}) * FROM [WorkflowInstances] WITH (UPDLOCK, READPAST, ROWLOCK)
+            SELECT TOP ({scan}) * FROM [WorkflowInstances] WITH (UPDLOCK, READPAST, ROWLOCK)
             WHERE ([LeaseExpiresAt] IS NULL OR [LeaseExpiresAt] <= {now})
               AND ([Status] IN ({(int)InstanceStatus.Pending}, {(int)InstanceStatus.Dispatchable}, {(int)InstanceStatus.Running})
                    OR ([Status] = {(int)InstanceStatus.RetryScheduled} AND ([NextRetryAt] IS NULL OR [NextRetryAt] <= {now})))
             """).ToListAsync(cancellationToken);
 
         var claimed = new List<WorkflowInstance>(rows.Count);
-        foreach (InstanceRow row in rows)
+        foreach (InstanceRow row in rows.OrderBy(r => Deserialize(r.Payload).CreatedAt))
         {
+            if (claimed.Count >= max)
+            {
+                break;
+            }
+
+            if (running is not null)
+            {
+                if (running.GetValueOrDefault(row.TenantId) >= limit)
+                {
+                    continue;
+                }
+
+                running[row.TenantId] = running.GetValueOrDefault(row.TenantId) + 1;
+            }
+
             WorkflowInstance current = Deserialize(row.Payload);
-            claimed.Add(Apply(row, current, new InstanceMutation
+            claimed.Add(Apply(row, current, now, new InstanceMutation
             {
                 Status = InstanceStatus.Running,
                 LeaseOwner = replicaId,
@@ -257,6 +297,18 @@ public sealed class SqlServerInstanceStore(IDbContextFactory<PrismDbContext> fac
         await SaveAsync(db, cancellationToken);
     }
 
+    public async ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        return await db.Instances.Where(x => x.InstanceId == instanceId && x.TenantId == tenantId).ExecuteDeleteAsync(cancellationToken);
+    }
+
+    public async ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        return await db.Instances.Where(x => x.TenantId == tenantId).ExecuteDeleteAsync(cancellationToken);
+    }
+
     private async ValueTask<bool> SaveAsync(PrismDbContext db, CancellationToken cancellationToken)
     {
         try
@@ -271,9 +323,31 @@ public sealed class SqlServerInstanceStore(IDbContextFactory<PrismDbContext> fac
     }
 
     private WorkflowInstance Apply(InstanceRow row, WorkflowInstance current, InstanceMutation mutation)
+        => Apply(row, current, clock.GetUtcNow(), mutation);
+
+    /// <summary>
+    /// Applies a mutation and keeps the active time: a spell in Running starts when the status enters it
+    /// and is added to <see cref="WorkflowInstance.ActiveDuration"/> when it leaves.
+    /// </summary>
+    private WorkflowInstance Apply(InstanceRow row, WorkflowInstance current, DateTimeOffset now, InstanceMutation mutation)
     {
+        InstanceStatus next = mutation.Status ?? current.Status;
+        TimeSpan active = current.ActiveDuration;
+        DateTimeOffset? since = current.RunningSince;
+        if (current.Status == InstanceStatus.Running && next != InstanceStatus.Running)
+        {
+            active += since is { } start && now > start ? now - start : TimeSpan.Zero;
+            since = null;
+        }
+        else if (current.Status != InstanceStatus.Running && next == InstanceStatus.Running)
+        {
+            since = now;
+        }
+
         WorkflowInstance updated = current with
         {
+            ActiveDuration = active,
+            RunningSince = since,
             Status = mutation.Status ?? current.Status,
             ResultJson = mutation.ResultJson ?? current.ResultJson,
             TerminalReason = mutation.TerminalReason ?? current.TerminalReason,
@@ -320,10 +394,42 @@ public sealed class SqlServerEventStore(IDbContextFactory<PrismDbContext> factor
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public async ValueTask AppendBatchAsync(IReadOnlyList<EventEnvelope> events, CancellationToken cancellationToken)
+        => await AppendAndAssignAsync(events, cancellationToken);
+
+    /// <summary>
+    /// Assigns each event the next sequence of its instance under an application lock on the instance,
+    /// so two writers never take the same number; the sequence a caller supplies is ignored.
+    /// </summary>
+    public async ValueTask<IReadOnlyList<EventEnvelope>> AppendAndAssignAsync(IReadOnlyList<EventEnvelope> events, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(events);
+        if (events.Count == 0) return [];
+
         await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
-        foreach (EventEnvelope envelope in events)
+        await using IDbContextTransaction transaction = await db.Database.BeginTransactionAsync(cancellationToken);
+        var next = new Dictionary<string, long>(StringComparer.Ordinal);
+        foreach (string instance in events.Select(e => e.InstanceId).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
         {
+            // An application lock on the instance, held to the commit: range locks taken by the read
+            // and then by the insert deadlocked two writers of one instance.
+            string resource = "prism.workflow.events:" + instance;
+            await db.Database.ExecuteSqlAsync(
+                $"EXEC sp_getapplock @Resource = {resource}, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 30000",
+                cancellationToken);
+            next[instance] = (await db.Database.SqlQuery<long>(
+                $"SELECT ISNULL(MAX([Sequence]), 0) AS [Value] FROM [WorkflowEvents] WHERE [InstanceId] = {instance}")
+                .ToListAsync(cancellationToken)).Single();
+        }
+
+        var stored = new EventEnvelope[events.Count];
+        for (int i = 0; i < events.Count; i++)
+        {
+            EventEnvelope envelope = events[i] with
+            {
+                Sequence = ++next[events[i].InstanceId],
+                TenantId = events[i].TenantId ?? TenantScope.CurrentTenant
+            };
+            stored[i] = envelope;
             db.Events.Add(new EventRow
             {
                 InstanceId = envelope.InstanceId,
@@ -337,7 +443,22 @@ public sealed class SqlServerEventStore(IDbContextFactory<PrismDbContext> factor
                 OccurredAt = envelope.OccurredAt
             });
         }
+
         await db.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return stored;
+    }
+
+    public async ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        return await db.Events.Where(row => row.InstanceId == instanceId && (row.TenantId == tenantId || row.TenantId == null)).ExecuteDeleteAsync(cancellationToken);
+    }
+
+    public async ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        return await db.Events.Where(row => row.TenantId == tenantId).ExecuteDeleteAsync(cancellationToken);
     }
 
     public async ValueTask<Page<EventEnvelope>> QueryAsync(EventQuery query, CancellationToken cancellationToken)

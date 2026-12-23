@@ -72,8 +72,15 @@ public interface IDriftAlertSink
 /// Records LLM quality signals and compares them to a rolling baseline.
 /// </summary>
 /// <remarks>
+/// <para>
 /// This middleware never fails an instance. A monitoring defect must not become an execution defect,
 /// so every fault inside it is swallowed and logged.
+/// </para>
+/// <para>
+/// Frozen (FL-6): no new feature, and the host registers it switched off (<see cref="DriftOptions.Enabled"/>).
+/// It and its baseline store are removed in the next major version. Model usage and cost are Prism
+/// Gateway's; a governed model call is an agent node of Prism-Agents.
+/// </para>
 /// </remarks>
 public sealed class LlmDriftMiddleware : IExecutorMiddleware
 {
@@ -113,8 +120,14 @@ public sealed class LlmDriftMiddleware : IExecutorMiddleware
 
     public int Order => -800;
 
+    /// <summary>
+    /// Whether the middleware applies to anything. True for an instance made directly; the host sets
+    /// it from <see cref="DriftOptions.Enabled"/>, which is off by default.
+    /// </summary>
+    public bool Enabled { get; init; } = true;
+
     public bool AppliesTo(ExecutorDescriptor descriptor)
-        => descriptor is not null && descriptor.ExecutorType == typeof(LlmExecutor);
+        => Enabled && descriptor is not null && descriptor.ExecutorType == typeof(LlmExecutor);
 
     public async ValueTask InvokeAsync(
         ExecutorInvocationContext context, ExecutorDelegate next, CancellationToken cancellationToken)

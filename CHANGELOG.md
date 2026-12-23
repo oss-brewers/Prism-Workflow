@@ -10,6 +10,159 @@ Prism Workflow starts its own version line at 1.0.0. It continues **Prism Flowli
 1.1.1 were published under the package IDs `OssBrewers.Prism.Flowline.*`. Their entries follow Prism Workflow's,
 under the heading Prism Flowline.
 
+## Unreleased
+
+The changes of the suite's plan for Prism AI Workflow (`design/design-changes/prism-ai-workflow-changes.md` in the
+Prism AI suite repository), items FL-1 to FL-13. Overloads that change are kept, marked obsolete, for one major
+version, so apart from the items under "Changed (breaking)" a host keeps working unchanged.
+
+### Added
+
+- **The model node on Prism Gateway** (FL-6). `LlmExecutor(id, options, IModelGateway)` asks the gateway for a client
+  for each call, with the instance's tenant (the gateway's `default` tenant for an instance that has none), the feature
+  `workflow.node`, and as tags the run, the instance (`ResourceId` and `workflow.instance`), the node, the workflow and
+  its version, so that the call is in the gateway's usage ledger under its instance. A model name is read as a model
+  reference `connection/model`, or as the name of a gateway route when it has no slash. The node's token counts and
+  cost come from the `ModelCallUsage` the gateway attaches to the response: `LlmResult` gains `Cost`, `Currency` and
+  `UsageSource`, and `llm.completed` gains `cost`, `currency`, `usageSource`, the cached and reasoning tokens, the price
+  version, the gateway's attempts and the models it failed over from. The lane is `Background`, or `Interactive` for a
+  node that streams deltas (`LlmOptions.Lane` overrides it). The core package references `PrismAI.Gateway.Abstractions`
+  only; a host adds the gateway's engine and its providers with `AddPrismGateway`.
+- A workflow document's model node uses `IModelGateway` when it is registered, before the obsolete resolver path.
+  `ModelNodeStartupCheck` stops the start when a registered document has a model node and none of `IModelGateway`,
+  `IChatClientResolver` or `IChatClient` is registered, with the fix in the message, and logs a warning for the
+  obsolete resolver path and for a price table in configuration.
+- The reference host registers Prism Gateway, with its OpenAI, Anthropic, OpenAI-compatible and Ollama providers, when
+  the `Prism:Gateway` section is configured (`PrismServiceOptions.UseGateway` overrides that).
+- An architecture test fails the build when a workflow package makes a model client other than through
+  `IModelGateway` or the obsolete resolver path, or when the library references the gateway's engine or a provider.
+
+- **PostgreSQL stores** (`PrismAI.Workflow.Stores.PostgreSql`, FL-1). All twelve stores, the checkpoint store and its
+  describer, over the schema `prism_workflow`, with Npgsql and no object-relational mapper. Versioned SQL migrations
+  embedded in the package and applied by `WorkflowMigrator` (ordered, transactional, under an advisory lock, with
+  checksums); `SchemaGuard` refuses a schema version the package does not support; the roles `prism_workflow_owner`
+  and `prism_workflow_app`. Event sequences are allocated in the store, instances and expired approvals are claimed
+  with `FOR UPDATE SKIP LOCKED`, and every table has row-level security enabled and forced (FL-9). Register with
+  `AddPostgreSqlStores(connectionString)`. The seven stores of Prism-RAG's host plugin are its starting point.
+- **Messaging over PostgreSQL** (`PrismAI.Workflow.Messaging.PostgreSql`, FL-2). The control channel and the
+  notification bus over `LISTEN` and `NOTIFY`, transient events included, with catch-up after a reconnection and gap
+  filling from the event store, and a domain-event broker. Register with `AddPostgreSqlMessaging()`. A deployment of
+  several replicas needs PostgreSQL and nothing else.
+- **Tenant scope** (FL-9). `TenantScope` carries the tenant of the operation in progress. The launcher, the runner,
+  the control and approval services, the HTTP routes and the sweepers set it; the dispatcher's claim, the sweepers,
+  domain-event delivery and retention run in a declared system scope. The PostgreSQL stores refuse a call outside any
+  scope, and the in-memory stores honour it as row-level security does.
+- **Erasure** (FL-5). Every store interface gains `DeleteForInstanceAsync` and `DeleteForTenantAsync`, as default
+  members that throw `NotSupportedException`. `IInstanceEraser` erases an instance (refusing one that is running,
+  cancelling one that is parked, the instance row last, safe to run again) or a whole tenant. `DELETE /instances/{id}`
+  and `DELETE /tenants/{tenantId}`, each with its permission, in the administration route group. `ICheckpointMaintenance`
+  is the erasure side of a checkpoint store.
+- **Route groups** (FL-10). `MapWorkflowApi(WorkflowApiGroups groups, string? authorizationPolicy, ...)` maps the groups
+  instances, control, approvals, node configuration, events, diagnostics and administration separately, behind the
+  host's authorisation policy, and refuses to map without a policy unless the host says it is a development host.
+- **Approvals raised from inside a node** (FL-4). `HostExecutor.RequestApprovalAsync` raises an approval under a
+  subject of the node's choosing, idempotently by key; the run parks, and the node is delivered its message again with
+  the `ApprovalOutcome` once the approval is settled. No request port is on the path, and such an approval never
+  dead-stops the instance. `IApprovalCoordinator.RaiseAsync` takes `ApprovalRaiseOptions` (idempotency key,
+  initiator) and `GetOutcomeAsync` returns the outcome.
+- **A rejection as an answer** (FL-4). `ApprovalGate.OnRejection`: `DeadStop`, the default and today's behaviour, or
+  `ReturnToNode`, which runs the node with the rejection (as its input when it accepts an `ApprovalOutcome`, and in
+  `ApprovalContext.Current` either way). The workflow document's gate gains `onRejection` and `escalationWindow`.
+- **Nodes that take no gate** (FL-11). `WorkflowBuildContext.UngatedNode(...)` and `"ungated": true` in a workflow
+  document. A tenant's policy for such a node is refused when written and ignored at run time.
+- **Yield at a superstep boundary** (FL-11). `WorkflowRunner.RequestYield()`, and `HostExecutorRuntime.RequestYield`
+  for a node: the run stops at the next superstep boundary, holding the engine at the checkpoint it has just committed,
+  and the instance becomes claimable from it. The drain asks every run to yield, so a shutdown loses no superstep and
+  waits for none. Event `workflow.yielded`.
+- **A limit for each tenant** (FL-12). `MaxConcurrentInstancesPerTenant`, applied in the claim from a count in the
+  store, so that it holds across replicas.
+- **Start requests** gain `InitiatorId` (over HTTP, the authenticated caller) and `MaxLifetime`.
+- `IHostMutex`, a lock across replicas for work one replica at a time should do; PostgreSQL registers one on
+  `pg_try_advisory_lock`.
+- The store contracts of `PrismAI.Workflow.Testing` gain `ErasureStoreContract`, `TenancyStoreContract`, and cases for
+  store-assigned sequences, approval claims, idempotent raises, escalation, active time and the per-tenant claim
+  (FL-13). The in-memory, SQL Server and PostgreSQL stores pass them, the tenancy contract excepted on SQL Server.
+- The SQL Server package gains `SqlServerAuditRecordStore`, and erasure on every store.
+- Telemetry: spans and the runner's log scope carry `prism.tenant.id` and `prism.run.id`. Event `approval.escalated`.
+
+### Changed
+
+- **Agent Framework 1.29.0 and .NET 11** (FL-3). The packages target `net11.0` and reference
+  `Microsoft.Agents.AI.Workflows` 1.29.0 and `Microsoft.Extensions.AI.Abstractions` 11.1.0 (above the framework's own
+  11.0.1, because Prism Gateway 1.0.0-alpha.1 needs it). The framework-executor
+  adapter still forwards its five lifecycle hooks by reflection: at 1.29.0 none has a public equivalent. The suite's
+  framework probe in Prism-Agents gains Prism AI Workflow's cases (scenario `WF`), which fail when a hook is renamed.
+- **Event sequences are assigned by the store** (N5). `IEventStore.AppendAndAssignAsync` returns the events as stored;
+  both sinks publish those. Two writers can no longer take the same number.
+- **Approvals.** The initiator of the instance is recorded on its approvals, so segregation of duties refuses them
+  (N1). Escalation hands the approval to the escalation assignees, extends it once by `EscalationWindow`, and writes an
+  event and an audit record (N2). A locked gate's assignees, quorum, expiry and expiry action are a floor (N4). A raise
+  with an idempotency key returns the first approval (N17). A decision wakes only an instance that is parked on an
+  approval, and only once its last pending approval is settled (N14); the runner looks again after it parks, and parks
+  on any approval it halted on even if it was decided before it looked (N13); `RespondAsync` wakes an instance parked
+  on an approval. The audit record of a decision is written after the wake, retried and never propagated (N7). Expired
+  approvals are claimed for a window, so that two sweepers never process one (N6).
+- **Tenants in the services** (N3). `IInstanceControl` and `IApprovalService.ApplyDecisionAsync` take the caller's
+  tenant; another tenant's instance or approval is answered as an unknown one, and a refused decision is audited.
+- **The retry lifetime counts time running** (N15), and a start request can set its own.
+- **Retention deletes what it reports** (N9), through the eraser, a page at a time, on one replica at a time, and
+  ends however many instances qualify.
+- **Options are read, or removed** (N10). `Retry:MaxAttempts` is the default of a start request;
+  `Approvals:DefaultExpiryHours` is the window of a gate a tenant turns on; `Approvals:PolicyCacheSeconds` caches policy
+  lookups; `Sse:HeartbeatSeconds` and `Sse:MaxSubscribersPerInstance` are applied by the event stream; `Egress:*` widens
+  and enforces the HTTP node of workflow documents; `Logging:*` reaches the request and response logging middleware;
+  `Checkpoint:Cadence` is validated at start-up, where only `SuperStep` is accepted.
+- **Configuration root** (FL-7). Options bind from `Prism:Workflow:`. The section `WorkflowHost` and the keys under
+  `Prism:Llm:` are still read for one major version, the new key winning, and each old key in use logs a warning.
+- **Failures of a model call** (FL-6). The default classifier retries a refusal of Prism Gateway that it marks
+  retryable, and dead-stops one it does not; a spent quota (`quota.exceeded`) dead-stops, because it resets at a period
+  boundary that no backoff of a run reaches. The terminal reason of a gateway refusal, or of a `WorkflowDeadStopException`
+  with a code, carries the code: `QuotaExceededException (quota.exceeded): ...`.
+- **The reference host** keeps audit records in the configured database (FL-8): PostgreSQL with
+  `Prism:PostgreSql:ConnectionString` (and `Prism:PostgreSql:MigrateOnStart`), or SQL Server. It maps the API behind
+  `Prism:Workflow:Api:AuthorizationPolicy`, anonymously only on a development host.
+
+### Changed (breaking)
+
+- **.NET 11.** A host on .NET 10 cannot load these packages.
+- **The claim wins over the header.** Over HTTP the tenant comes from the `tenant_id` claim; `X-Tenant-Id` is honoured
+  only where no claim is present and the host allows it (`WorkflowApiOptions.AllowTenantHeader`).
+  `WorkflowApiOptions.HeaderOverridesClaim` restores the old order for one major version.
+- **Every route that takes an identifier checks the tenant**, and answers 404 for another tenant's instance or approval.
+- **An approval with no assignee** can be decided by an authenticated caller only when it holds
+  `Approvals:ApproverPermission` (default `prism.workflow.approve`). Set it empty for the old behaviour.
+- **Retention is off until its periods are set**: `Retention:InstanceDays` and `Retention:AuditDays` are now optional,
+  and `Retention:CheckpointDays` is removed.
+- A decision no longer makes an instance that is not parked claimable.
+- **Drift monitoring is off** unless `Drift:Enabled` is set (FL-6). The drift middleware and its baseline store are
+  frozen: no new feature, and removed in 2.0.0. A deployment that wants a model's behaviour governed uses an agent node of
+  Prism-Agents.
+- **The package depends on `PrismAI.Gateway.Abstractions`**, which is a prerelease (1.0.0-alpha.1) until Prism Gateway
+  is published; until then it restores from `../Prism-Gateway/build/local-feed` (`build/gateway-feed.ps1`).
+
+### Deprecated
+
+- `MapWorkflowApi()` with no arguments; the tenantless overloads of `IInstanceControl` and of
+  `IApprovalService.ApplyDecisionAsync`; `Endpoints.TenantId(HttpContext)`; the configuration section `WorkflowHost`
+  and the keys under `Prism:Llm:`. Each is removed in the next major version.
+- The model node's own client and prices (FL-6): the `LlmExecutor` constructor that takes a resolver function,
+  `IChatClientResolver` and a bare `IChatClient` registration as the model node's client, `IModelPricing`,
+  `ModelPricing`, `ModelPrice` and the prices under `Prism:Workflow:Llm:Pricing` (and `Prism:Llm:Pricing`). The price
+  table receives no new entry and is read only on the resolver path. **Removed in 2.0.0**, together with
+  `LlmDriftMiddleware`, `IDriftBaselineStore`, `InMemoryDriftBaselineStore` and `DriftOptions`.
+
+### Removed
+
+- `Events:BatchSize`, `Events:ChannelCapacity` and `Events:RetentionDays`, which nothing read.
+- The reference host's SQLite audit-record store, its migrations and its package references.
+
+### Not in this release
+
+- **Publishing to nuget.org** waits for a published Prism Gateway: a stable `PrismAI.Workflow` cannot depend on the
+  prerelease `PrismAI.Gateway.Abstractions` (`dotnet pack` warns NU5104).
+- The tenancy contract does not run on the SQL Server stores, which have no row-level security.
+- The pipeline jobs that run the store contracts on PostgreSQL 15 to 18; `PRISM_POSTGRES_IMAGE` selects the version.
+
 ## 1.0.0 - Unreleased
 
 The first release of **Prism Workflow**: Prism Flowline 1.1.1 under a name that says what it offers, and under

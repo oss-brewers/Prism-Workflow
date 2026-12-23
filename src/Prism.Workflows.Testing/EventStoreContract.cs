@@ -5,9 +5,11 @@ namespace Prism.Workflows.Testing;
 
 /// <summary>What every <see cref="IEventStore"/> must do, whatever it is built on.</summary>
 /// <remarks>
-/// The writer assigns each event its sequence; the store keeps every one it is given and reads them
-/// back in sequence order with nothing missing, because the SSE <c>id:</c> is that sequence and a
-/// reconnecting client resumes from it. A gap a reader can see is an event that client never gets.
+/// The store assigns each event its sequence: the next number of its instance, in the order the batch
+/// gives, in one atomic step, whatever number the writer supplied. It reads them back in sequence order
+/// with nothing missing, because the SSE <c>id:</c> is that sequence and a reconnecting client resumes
+/// from it. A gap a reader can see is an event that client never gets, and a number two writers both
+/// take is an event one of them never gets.
 /// </remarks>
 public sealed class EventStoreContract
 {
@@ -189,6 +191,72 @@ public sealed class EventStoreContract
             Expect.Json(written.PayloadJson, streamed.PayloadJson, "a streamed payload reads back unchanged too");
         }
     });
+
+    public Task The_store_assigns_sequences_in_append_order() => Run(nameof(The_store_assigns_sequences_in_append_order), async (ctx, store) =>
+    {
+        string instance = ctx.NewId("inst");
+
+        IReadOnlyList<EventEnvelope> first = await store.AppendAndAssignAsync([Event(ctx, instance, 0, "a"), Event(ctx, instance, 0, "b")], default);
+        IReadOnlyList<EventEnvelope> second = await store.AppendAndAssignAsync([Event(ctx, instance, 99, "c"), Event(ctx, instance, 7, "d")], default);
+
+        Expect.Sequence([1L, 2L], first.Select(e => e.Sequence), "a first batch takes 1 and 2, whatever the writer supplied");
+        Expect.Sequence([3L, 4L], second.Select(e => e.Sequence), "the next batch follows on, whatever the writer supplied");
+
+        Page<EventEnvelope> page = await store.QueryAsync(new EventQuery(instance), default);
+        Expect.Sequence(["a", "b", "c", "d"], page.Items.Select(e => e.EventType), "events read back in the order they were appended");
+        Expect.Sequence([1L, 2L, 3L, 4L], page.Items.Select(e => e.Sequence), "the stored sequences are the ones returned");
+    });
+
+    public Task AppendBatch_assigns_sequences_too() => Run(nameof(AppendBatch_assigns_sequences_too), async (ctx, store) =>
+    {
+        string instance = ctx.NewId("inst");
+        await store.AppendBatchAsync([Event(ctx, instance, 5, "a"), Event(ctx, instance, 5, "b"), Event(ctx, instance, 5, "c")], default);
+
+        Expect.Sequence([1L, 2L, 3L], await ReadAllAsync(store, instance, 0),
+            "AppendBatchAsync assigns as AppendAndAssignAsync does: three events supplied with one number take three");
+    });
+
+    /// <remarks>
+    /// The race N5 describes: writers outside a run, each with a counter of its own, supply the same
+    /// numbers. Every event must land once, with a number of its own, and each writer's events stay in
+    /// that writer's order.
+    /// </remarks>
+    public Task Concurrent_writers_supplying_the_same_sequences_never_collide() =>
+        Run(nameof(Concurrent_writers_supplying_the_same_sequences_never_collide), async (ctx, store) =>
+        {
+            const int writers = 8;
+            const int each = 25;
+            string instance = ctx.NewId("inst");
+
+            Contention.Outcome<int>[] outcomes = await Contention.RaceAsync(writers, async w =>
+            {
+                for (int i = 1; i <= each; i += 5)
+                {
+                    await store.AppendAndAssignAsync(
+                        [.. Enumerable.Range(i, 5).Select(s => Event(ctx, instance, s, $"w{w}") with { PayloadJson = $$"""{"n":{{s}}}""" })],
+                        default);
+                }
+
+                return each;
+            });
+
+            Contention.NoneThrew(outcomes, "writers that supply the same numbers all succeed");
+
+            var read = new List<EventEnvelope>();
+            await foreach (EventEnvelope envelope in store.ReadAsync(instance, 0, default))
+            {
+                read.Add(envelope);
+            }
+
+            Expect.Sequence(Enumerable.Range(1, writers * each).Select(s => (long)s), read.Select(e => e.Sequence),
+                "every event has a number of its own, from 1 with no gap");
+
+            foreach (IGrouping<string, EventEnvelope> writer in read.GroupBy(e => e.EventType))
+            {
+                int[] order = [.. writer.Select(e => System.Text.Json.JsonDocument.Parse(e.PayloadJson).RootElement.GetProperty("n").GetInt32())];
+                Expect.Sequence(Enumerable.Range(1, each), order, $"writer {writer.Key}'s events keep the order it appended them in");
+            }
+        });
 
     private Task Run(string name, Func<StoreContractContext, IEventStore, Task> body)
         => ContractRunner.RunAsync(name, _create, body);

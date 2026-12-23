@@ -383,8 +383,12 @@ public class CodeGateVariationTests : IClassFixture<CodeAuthoringHostFixture>
         (string instanceId, string approvalId) =
             await _host.StartAndParkAsync(_client, "expire-escalate", new OrderContext("ORD-E5"));
 
-        await _host.SweepAfterExpiryAsync(approvalId);   // escalates
-        await _host.SweepAsync();   // falls through
+        await _host.SweepAfterExpiryAsync(approvalId);   // escalates, and extends the window once
+        await _host.SweepAsync();
+        (await _host.ApprovalAsync(approvalId))!.State.Should().Be(ApprovalState.Pending,
+            "the extended window has not run out yet");
+
+        await _host.SweepAfterExpiryAsync(approvalId);   // the second expiry falls through
 
         (await _host.ApprovalAsync(approvalId))!.State.Should().Be(ApprovalState.Expired);
 
@@ -393,12 +397,12 @@ public class CodeGateVariationTests : IClassFixture<CodeAuthoringHostFixture>
     }
 
     /// <summary>
-    /// The escalation branch re-opens the request but never moves <c>ExpiresAt</c>, so the reprieve
-    /// it grants is zero-length: the very next sweep finds the request due again. Pinned because an
-    /// author reading <c>OnExpiry(ExpiryAction.Escalate)</c> would expect a fresh window.
+    /// Escalation reassigns the request and extends its window once, by the gate's escalation window
+    /// or, when it names none, by its original window (plan FL-4, finding N2). It used to re-open the
+    /// request without moving <c>ExpiresAt</c>, a reprieve of zero length.
     /// </summary>
     [Fact]
-    public async Task An_escalation_does_not_grant_a_fresh_window()
+    public async Task An_escalation_grants_one_fresh_window()
     {
         (_, string approvalId) =
             await _host.StartAndParkAsync(_client, "expire-escalate", new OrderContext("ORD-E6"));
@@ -409,8 +413,8 @@ public class CodeGateVariationTests : IClassFixture<CodeAuthoringHostFixture>
 
         ApprovalRequest? after = await _host.ApprovalAsync(approvalId);
 
-        after!.ExpiresAt.Should().Be(before,
-            "when escalation starts extending the window, this assertion should become BeAfter(before)");
+        after!.ExpiresAt.Should().BeAfter(before, "an escalation extends the window once");
+        after.EscalatedOnce.Should().BeTrue();
     }
 }
 

@@ -24,10 +24,19 @@ public class ApprovalCoordinatorTests
             _approvals, _instances, new DirectNotificationSink(_events), new NotificationSequencer(), _audit, _clock);
     }
 
+    /// <summary>An instance parked on its approval, as a run leaves it: a decision wakes only a parked instance.</summary>
     private async Task<WorkflowInstance> SeedInstanceAsync(string id = "i1")
-        => await _instances.CreateAsync(TestFactory.CreateRequest(instanceId: id), default);
+    {
+        await _instances.CreateAsync(TestFactory.CreateRequest(instanceId: id), default);
+        await _instances.UpdateAsync(id, m => m.Status = InstanceStatus.AwaitingApproval, default);
+        return (await _instances.GetAsync(id, default))!;
+    }
 
+    /// <summary>A trusted approver: holds the permission an approval with no assignee needs.</summary>
     private static ClaimsPrincipal User(string id, params string[] roles)
+        => UserWithout(id, ["prism.workflow.approve", .. roles]);
+
+    private static ClaimsPrincipal UserWithout(string id, params string[] roles)
     {
         var identity = new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, id)], "test");
         foreach (string role in roles)
@@ -222,7 +231,7 @@ public class ApprovalCoordinatorTests
     }
 
     [Fact]
-    public async Task Empty_assignee_list_permits_any_principal()
+    public async Task Empty_assignee_list_permits_any_principal_holding_the_approver_permission()
     {
         ApprovalRequest approval = await RaiseAsync();
 
@@ -395,7 +404,12 @@ public class ApprovalCoordinatorTests
         ApprovalRequest? afterFirst = await _approvals.GetAsync(approval.ApprovalId, default);
         afterFirst!.State.Should().Be(ApprovalState.Pending);
         afterFirst.EscalatedOnce.Should().BeTrue();
+        afterFirst.ExpiresAt.Should().Be(_clock.GetUtcNow().AddHours(1), "the window is extended once, by the original window");
 
+        // The extended window has not run out: a sweep now leaves it alone.
+        (await _coordinator.SweepExpiredAsync(default)).Should().Be(0);
+
+        _clock.Advance(TimeSpan.FromHours(2));
         await _coordinator.SweepExpiredAsync(default);
 
         (await _approvals.GetAsync(approval.ApprovalId, default))!.State.Should().Be(ApprovalState.Expired);

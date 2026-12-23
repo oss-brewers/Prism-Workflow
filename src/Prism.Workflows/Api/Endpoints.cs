@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace Prism.Workflows.Api;
 
@@ -111,29 +112,122 @@ public sealed record SubscriptionDto(
 
 public static class Endpoints
 {
-    public static IEndpointRouteBuilder MapWorkflowApi(this IEndpointRouteBuilder app)
+    /// <summary>
+    /// Maps the route groups <paramref name="groups"/> names, each behind the host's authorisation
+    /// policy, with the caller's tenant taken from its <c>tenant_id</c> claim.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The component adds no authentication: the host authenticates, and names the policy every route
+    /// requires. Mapping with no policy is refused unless <see cref="WorkflowApiOptions.AllowAnonymous"/>
+    /// says this is a development host.
+    /// </para>
+    /// <para>
+    /// Each request runs in a <see cref="TenantScope"/> of its caller's tenant, and every route that takes
+    /// an identifier answers 404 for another tenant's instance or approval, as for one that does not exist.
+    /// </para>
+    /// </remarks>
+    public static IEndpointRouteBuilder MapWorkflowApi(
+        this IEndpointRouteBuilder app, WorkflowApiGroups groups, string? authorizationPolicy,
+        Action<WorkflowApiOptions>? configure = null)
     {
         ArgumentNullException.ThrowIfNull(app);
 
-        MapCatalog(app);
-        MapInstances(app);
-        MapEvents(app);
-        MapControl(app);
-        MapApprovals(app);
-        MapDiagnostics(app);
+        var options = new WorkflowApiOptions { AuthorizationPolicy = authorizationPolicy };
+        configure?.Invoke(options);
+
+        if (options.AuthorizationPolicy is null && !options.AllowAnonymous)
+        {
+            throw new InvalidOperationException(
+                "MapWorkflowApi needs the host's authorisation policy: the component adds no authentication of its own. " +
+                "Pass a policy name, or set WorkflowApiOptions.AllowAnonymous on a development host.");
+        }
+
+        RouteGroupBuilder root = app.MapGroup(string.Empty);
+        if (options.AuthorizationPolicy is { } policy)
+        {
+            root.RequireAuthorization(policy);
+        }
+
+        root.AddEndpointFilter(new TenantScopeFilter(options));
+
+        if (groups.HasFlag(WorkflowApiGroups.Instances))
+        {
+            MapCatalog(root);
+            MapInstances(root);
+        }
+
+        if (groups.HasFlag(WorkflowApiGroups.Control))
+        {
+            MapStart(root);
+            MapControl(root);
+        }
+
+        if (groups.HasFlag(WorkflowApiGroups.Approvals))
+        {
+            MapApprovals(root);
+        }
+
+        if (groups.HasFlag(WorkflowApiGroups.NodeConfiguration))
+        {
+            MapNodeConfiguration(root);
+        }
+
+        if (groups.HasFlag(WorkflowApiGroups.Events))
+        {
+            MapEvents(root);
+            MapDomainEvents(root);
+        }
+
+        if (groups.HasFlag(WorkflowApiGroups.Diagnostics))
+        {
+            MapDiagnostics(root);
+            MapSubscriptions(root);
+        }
+
+        if (groups.HasFlag(WorkflowApiGroups.Administration))
+        {
+            MapAdministration(root, options);
+        }
 
         return app;
     }
 
+    /// <summary>Maps every route of the 1.0 API with no authorisation, and the tenant header over the claim.</summary>
+    /// <remarks>
+    /// Kept for one major version so that a host keeps working unchanged. It logs a warning at start-up;
+    /// move to <see cref="MapWorkflowApi(IEndpointRouteBuilder, WorkflowApiGroups, string?, Action{WorkflowApiOptions}?)"/>.
+    /// </remarks>
+    [Obsolete("Map route groups behind the host's authorisation policy: MapWorkflowApi(groups, policy). " +
+              "This overload maps every route with no authorisation and lets a header choose the tenant, and is removed in the next major version.")]
+    public static IEndpointRouteBuilder MapWorkflowApi(this IEndpointRouteBuilder app)
+    {
+        ArgumentNullException.ThrowIfNull(app);
+
+        app.ServiceProvider.GetService<ILoggerFactory>()?.CreateLogger("Prism.Workflows.Api")
+            .LogWarning("MapWorkflowApi() maps every workflow route with no authorisation and lets the X-Tenant-Id header choose " +
+                        "the tenant. Use MapWorkflowApi(groups, authorizationPolicy).");
+
+        return app.MapWorkflowApi(WorkflowApiGroups.Legacy, authorizationPolicy: null, options =>
+        {
+            options.AllowAnonymous = true;
+            options.AllowTenantHeader = true;
+#pragma warning disable CS0618 // the obsolete overload keeps the obsolete order, on purpose
+            options.HeaderOverridesClaim = true;
+#pragma warning restore CS0618
+        });
+    }
+
     private static void MapDiagnostics(IEndpointRouteBuilder app)
     {
-        app.MapGet("/diagnostics/metrics", async (IInstanceStore instances, IApprovalStore approvals, CancellationToken ct) =>
+        app.MapGet("/diagnostics/metrics", async (HttpContext http, IInstanceStore instances, IApprovalStore approvals, CancellationToken ct) =>
         {
-            Page<WorkflowInstance> active = await instances.QueryAsync(new InstanceQuery { Statuses = [InstanceStatus.Running] }, ct);
-            Page<WorkflowInstance> completed = await instances.QueryAsync(new InstanceQuery { Statuses = [InstanceStatus.Completed] }, ct);
-            Page<WorkflowInstance> failed = await instances.QueryAsync(new InstanceQuery { Statuses = [InstanceStatus.Failed, InstanceStatus.DeadStopped] }, ct);
-            Page<WorkflowInstance> pending = await instances.QueryAsync(new InstanceQuery { Statuses = [InstanceStatus.Pending, InstanceStatus.RetryScheduled, InstanceStatus.Dispatchable] }, ct);
-            IReadOnlyList<ApprovalRequest> pendingApprovals = await approvals.QueryPendingAsync(null, null, 1000, ct);
+            string tenant = http.CallerTenant();
+            Page<WorkflowInstance> active = await instances.QueryAsync(new InstanceQuery { TenantId = tenant, Statuses = [InstanceStatus.Running] }, ct);
+            Page<WorkflowInstance> completed = await instances.QueryAsync(new InstanceQuery { TenantId = tenant, Statuses = [InstanceStatus.Completed] }, ct);
+            Page<WorkflowInstance> failed = await instances.QueryAsync(new InstanceQuery { TenantId = tenant, Statuses = [InstanceStatus.Failed, InstanceStatus.DeadStopped] }, ct);
+            Page<WorkflowInstance> pending = await instances.QueryAsync(new InstanceQuery { TenantId = tenant, Statuses = [InstanceStatus.Pending, InstanceStatus.RetryScheduled, InstanceStatus.Dispatchable] }, ct);
+            IReadOnlyList<ApprovalRequest> pendingApprovals = await approvals.QueryPendingAsync(tenant, null, 1000, ct);
 
             return Results.Ok(new
             {
@@ -199,7 +293,6 @@ public static class Endpoints
                 });
         });
 
-        MapNodeConfiguration(app);
     }
 
     /// <summary>
@@ -210,7 +303,7 @@ public static class Endpoints
     {
         app.MapGet("/workflows/{name}/versions/{version}/nodes", async (
             string name, string version, HttpContext http, IGateConfigurationService config, CancellationToken cancellationToken) =>
-            (await config.GetNodesAsync(name, version, http.TenantId(), cancellationToken).ConfigureAwait(false))
+            (await config.GetNodesAsync(name, version, http.CallerTenant(), cancellationToken).ConfigureAwait(false))
                 .ToHttpResult());
 
         app.MapPut("/workflows/{name}/versions/{version}/nodes", async (
@@ -226,7 +319,7 @@ public static class Endpoints
             }
 
             return (await config
-                .SetNodesAsync(name, version, http.TenantId(), body.Nodes, http.User, cancellationToken)
+                .SetNodesAsync(name, version, http.CallerTenant(), body.Nodes, http.User, cancellationToken)
                 .ConfigureAwait(false))
                 .ToHttpResult();
         });
@@ -244,7 +337,7 @@ public static class Endpoints
             }
 
             return (await config
-                .SetNodesAsync(name, version, http.TenantId(),
+                .SetNodesAsync(name, version, http.CallerTenant(),
                     new Dictionary<string, ExecutionPolicyDto> { [executorId] = body }, http.User, cancellationToken)
                 .ConfigureAwait(false))
                 .ToHttpResult();
@@ -254,67 +347,16 @@ public static class Endpoints
             string name, string version, string executorId, HttpContext http,
             IGateConfigurationService config, CancellationToken cancellationToken) =>
             (await config
-                .ResetNodeAsync(name, version, http.TenantId(), executorId, http.User, cancellationToken)
+                .ResetNodeAsync(name, version, http.CallerTenant(), executorId, http.User, cancellationToken)
                 .ConfigureAwait(false))
                 .ToHttpResult());
     }
 
     private static void MapInstances(IEndpointRouteBuilder app)
     {
-        app.MapPost("/workflows/{name}/instances", async (
-            string name,
-            string? version,
-            StartInstanceRequest body,
-            HttpContext http,
-            IInstanceLauncher launcher,
-            CancellationToken cancellationToken) =>
+        app.MapGet("/instances/{id}", async (string id, HttpContext http, IInstanceStore instances, CancellationToken cancellationToken) =>
         {
-            string tenantId = http.TenantId();
-            string? idempotencyKey = http.Request.Headers["Idempotency-Key"].FirstOrDefault();
-
-            StartResult result = await launcher
-                .StartAsync(name, version, body ?? new StartInstanceRequest(), tenantId, idempotencyKey, cancellationToken)
-                .ConfigureAwait(false);
-
-            switch (result.Kind)
-            {
-                case StartResultKind.UnknownWorkflow:
-                    return Results.Problem(
-                        title: "Unknown workflow",
-                        detail: $"No workflow named '{name}'{(version is null ? "" : $" at version '{version}'")} is registered.",
-                        statusCode: StatusCodes.Status404NotFound);
-
-                case StartResultKind.InvalidContext:
-                    return Results.ValidationProblem(result.Errors!.ToDictionary(kv => kv.Key, kv => kv.Value));
-
-                case StartResultKind.Duplicate:
-                    // Idempotent replay returns the original instance rather than creating a second.
-                    return Results.Accepted(
-                        $"/instances/{result.Instance!.InstanceId}", result.Instance.ToDto());
-
-                default:
-                    break;
-            }
-
-            string? prefer = http.Request.Headers["Prefer"].FirstOrDefault();
-            if (PreferParser.TryGetWait(prefer, out int wait))
-            {
-                WorkflowInstance? completed = await launcher.WaitForTerminalAsync(
-                    result.Instance!.InstanceId, TimeSpan.FromSeconds(Math.Min(wait, 60)), cancellationToken)
-                    .ConfigureAwait(false);
-
-                if (completed is not null)
-                {
-                    return Results.Ok(completed.ToDto());
-                }
-            }
-
-            return Results.Accepted($"/instances/{result.Instance!.InstanceId}", result.Instance.ToDto());
-        });
-
-        app.MapGet("/instances/{id}", async (string id, IInstanceStore instances, CancellationToken cancellationToken) =>
-        {
-            WorkflowInstance? instance = await instances.GetAsync(id, cancellationToken).ConfigureAwait(false);
+            WorkflowInstance? instance = await instances.ForCallerAsync(id, http, cancellationToken).ConfigureAwait(false);
             return instance is null ? Results.NotFound() : Results.Ok(instance.ToDto());
         });
 
@@ -326,12 +368,13 @@ public static class Endpoints
             string name,
             string id,
             [FromQuery] string? section,
+            HttpContext http,
             IInstanceStore instances,
             IWorkflowRegistry registry,
             IAuditRecordStore auditRecords,
             CancellationToken cancellationToken) =>
         {
-            WorkflowInstance? instance = await instances.GetAsync(id, cancellationToken).ConfigureAwait(false);
+            WorkflowInstance? instance = await instances.ForCallerAsync(id, http, cancellationToken).ConfigureAwait(false);
 
             // A mismatched workflow name is a wrong URL, not a different resource — reading an
             // instance through another workflow's route would make the route meaningless.
@@ -379,7 +422,7 @@ public static class Endpoints
 
             Page<WorkflowInstance> page = await instances.QueryAsync(new InstanceQuery
             {
-                TenantId = http.TenantId(),
+                TenantId = http.CallerTenant(),
                 Statuses = statuses is { Length: > 0 } ? statuses : null,
                 WorkflowName = workflow,
                 CorrelationId = correlationId,
@@ -392,8 +435,13 @@ public static class Endpoints
 
         app.MapGet("/instances/{id}/logs", async (
             string id, [FromQuery] string? level, [FromQuery] string? executorId, [FromQuery] int? limit,
-            ILogStore logs, CancellationToken cancellationToken) =>
+            HttpContext http, IInstanceStore instances, ILogStore logs, CancellationToken cancellationToken) =>
         {
+            if (await instances.ForCallerAsync(id, http, cancellationToken).ConfigureAwait(false) is null)
+            {
+                return Results.NotFound();
+            }
+
             IReadOnlyList<InstanceLogEntry> entries = await logs
                 .QueryAsync(id, level, executorId, Math.Clamp(limit ?? 200, 1, 1000), cancellationToken)
                 .ConfigureAwait(false);
@@ -401,16 +449,19 @@ public static class Endpoints
             return Results.Ok(new { items = entries });
         });
 
-        app.MapGet("/instances/{id}/checkpoints", (string id, ICheckpointDescriber checkpoints) =>
-            Results.Ok(new
-            {
-                items = checkpoints.Describe(id).Select(c => new
+        app.MapGet("/instances/{id}/checkpoints", async (
+            string id, HttpContext http, IInstanceStore instances, ICheckpointDescriber checkpoints, CancellationToken cancellationToken) =>
+            await instances.ForCallerAsync(id, http, cancellationToken).ConfigureAwait(false) is null
+                ? Results.NotFound()
+                : Results.Ok(new
                 {
-                    checkpointId = c.CheckpointId,
-                    sizeBytes = c.SizeBytes,
-                    committedAt = c.CommittedAt
-                })
-            }));
+                    items = checkpoints.Describe(id).Select(c => new
+                    {
+                        checkpointId = c.CheckpointId,
+                        sizeBytes = c.SizeBytes,
+                        committedAt = c.CommittedAt
+                    })
+                }));
     }
 
     private static void MapEvents(IEndpointRouteBuilder app)
@@ -424,9 +475,15 @@ public static class Endpoints
             [FromQuery] string? types,
             [FromQuery] string? format,
             HttpContext http,
+            IInstanceStore instances,
             IEventStore store,
             CancellationToken cancellationToken) =>
         {
+            if (await instances.ForCallerAsync(id, http, cancellationToken).ConfigureAwait(false) is null)
+            {
+                return Results.NotFound();
+            }
+
             string[]? typeFilter = types?
                 .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
@@ -451,7 +508,7 @@ public static class Endpoints
             string id, HttpContext http, IInstanceStore instances, IEventStore store,
             IServiceProvider services, CancellationToken cancellationToken) =>
         {
-            WorkflowInstance? instance = await instances.GetAsync(id, cancellationToken).ConfigureAwait(false);
+            WorkflowInstance? instance = await instances.ForCallerAsync(id, http, cancellationToken).ConfigureAwait(false);
             if (instance is null)
             {
                 return Results.NotFound();
@@ -475,17 +532,28 @@ public static class Endpoints
                 from = parsed;
             }
 
+            SseOptions sse = services.GetService<Microsoft.Extensions.Options.IOptions<WorkflowHostOptions>>()?.Value.Sse ?? new SseOptions();
+            using IDisposable? slot = SseSubscribers.TryEnter(id, sse.MaxSubscribersPerInstance);
+            if (slot is null)
+            {
+                return Results.Problem(
+                    title: "Too many live streams for this instance",
+                    detail: $"This process serves at most {sse.MaxSubscribersPerInstance} live streams of one instance.",
+                    statusCode: StatusCodes.Status429TooManyRequests);
+            }
+
             var bus = services.GetService<INotificationBus>();
-            await Sse.StreamAsync(http, id, from, instance.Status.IsTerminal(), store, bus, cancellationToken)
+            await Sse.StreamAsync(http, id, from, instance.Status.IsTerminal(), store, bus, cancellationToken,
+                    TimeSpan.FromSeconds(Math.Max(1, sse.HeartbeatSeconds)))
                 .ConfigureAwait(false);
 
             return Results.Empty;
         });
 
         app.MapGet("/instances/{id}/graph", async (
-            string id, IInstanceStore instances, IEventStore store, CancellationToken cancellationToken) =>
+            string id, HttpContext http, IInstanceStore instances, IEventStore store, CancellationToken cancellationToken) =>
         {
-            WorkflowInstance? instance = await instances.GetAsync(id, cancellationToken).ConfigureAwait(false);
+            WorkflowInstance? instance = await instances.ForCallerAsync(id, http, cancellationToken).ConfigureAwait(false);
             if (instance is null)
             {
                 return Results.NotFound();
@@ -515,7 +583,7 @@ public static class Endpoints
     {
         app.MapPost("/instances/{id}/cancel", async (
             string id, CancelRequestDto? body, HttpContext http, IInstanceControl control, CancellationToken cancellationToken) =>
-            (await control.CancelAsync(id, body?.Reason, http.User, cancellationToken).ConfigureAwait(false)).ToHttpResult());
+            (await control.CancelAsync(id, body?.Reason, http.User, http.CallerTenant(), cancellationToken).ConfigureAwait(false)).ToHttpResult());
 
         app.MapPost("/instances/{id}/rerun", async (
             string id, RerunRequestDto? body, HttpContext http, IInstanceControl control, CancellationToken cancellationToken) =>
@@ -525,47 +593,51 @@ public static class Endpoints
                 : RerunMode.Restart;   // safe default: a new instance, source untouched
 
             ControlResult result = mode == RerunMode.Resume
-                ? await control.ResumeAsync(id, body?.FromCheckpointId, body?.Reason, http.User, cancellationToken).ConfigureAwait(false)
-                : await control.RestartAsync(id, body?.Context, body?.Reason, http.User, cancellationToken).ConfigureAwait(false);
+                ? await control.ResumeAsync(id, body?.FromCheckpointId, body?.Reason, http.User, http.CallerTenant(), cancellationToken).ConfigureAwait(false)
+                : await control.RestartAsync(id, body?.Context, body?.Reason, http.User, http.CallerTenant(), cancellationToken).ConfigureAwait(false);
 
             return result.ToHttpResult();
         });
 
         app.MapPost("/instances/{id}/retry", async (
             string id, CancelRequestDto? body, HttpContext http, IInstanceControl control, CancellationToken cancellationToken) =>
-            (await control.RetryNowAsync(id, body?.Reason, http.User, cancellationToken).ConfigureAwait(false)).ToHttpResult());
+            (await control.RetryNowAsync(id, body?.Reason, http.User, http.CallerTenant(), cancellationToken).ConfigureAwait(false)).ToHttpResult());
 
         app.MapPost("/instances/{id}/suspend", async (
             string id, CancelRequestDto? body, HttpContext http, IInstanceControl control, CancellationToken cancellationToken) =>
-            (await control.SuspendAsync(id, body?.Reason, http.User, cancellationToken).ConfigureAwait(false)).ToHttpResult());
+            (await control.SuspendAsync(id, body?.Reason, http.User, http.CallerTenant(), cancellationToken).ConfigureAwait(false)).ToHttpResult());
 
         app.MapPost("/instances/{id}/resume", async (
             string id, CancelRequestDto? body, HttpContext http, IInstanceControl control, CancellationToken cancellationToken) =>
-            (await control.ResumeSuspendedAsync(id, body?.Reason, http.User, cancellationToken).ConfigureAwait(false)).ToHttpResult());
+            (await control.ResumeSuspendedAsync(id, body?.Reason, http.User, http.CallerTenant(), cancellationToken).ConfigureAwait(false)).ToHttpResult());
 
         app.MapGet("/instances/{id}/requests", async (
-            string id, IExternalRequestStore requests, CancellationToken cancellationToken) =>
-            Results.Ok(new
-            {
-                items = (await requests.ListForInstanceAsync(id, cancellationToken).ConfigureAwait(false))
-                    .Select(request => request.ToDto())
-            }));
+            string id, HttpContext http, IInstanceStore instances, IExternalRequestStore requests, CancellationToken cancellationToken) =>
+            await instances.ForCallerAsync(id, http, cancellationToken).ConfigureAwait(false) is null
+                ? Results.NotFound()
+                : Results.Ok(new
+                {
+                    items = (await requests.ListForInstanceAsync(id, cancellationToken).ConfigureAwait(false))
+                        .Select(request => request.ToDto())
+                }));
 
         app.MapPost("/instances/{id}/requests/{requestId}/response", async (
             string id, string requestId, RespondRequestDto body, HttpContext http, IInstanceControl control,
             CancellationToken cancellationToken) =>
-            (await control.RespondAsync(id, requestId, body.Response, http.User, cancellationToken).ConfigureAwait(false)).ToHttpResult());
+            (await control.RespondAsync(id, requestId, body.Response, http.User, http.CallerTenant(), cancellationToken).ConfigureAwait(false)).ToHttpResult());
     }
 
     private static void MapApprovals(IEndpointRouteBuilder app)
     {
         app.MapGet("/instances/{id}/approvals", async (
-            string id, IApprovalStore approvals, CancellationToken cancellationToken) =>
-            Results.Ok(new
-            {
-                items = (await approvals.ListForInstanceAsync(id, cancellationToken).ConfigureAwait(false))
-                    .Select(a => a.ToDto())
-            }));
+            string id, HttpContext http, IInstanceStore instances, IApprovalStore approvals, CancellationToken cancellationToken) =>
+            await instances.ForCallerAsync(id, http, cancellationToken).ConfigureAwait(false) is null
+                ? Results.NotFound()
+                : Results.Ok(new
+                {
+                    items = (await approvals.ListForInstanceAsync(id, cancellationToken).ConfigureAwait(false))
+                        .Select(a => a.ToDto())
+                }));
 
         app.MapGet("/approvals", async (
             [FromQuery] string? assignee, [FromQuery] int? limit,
@@ -574,17 +646,19 @@ public static class Endpoints
             string[]? assignees = assignee is { Length: > 0 } ? [assignee] : null;
 
             IReadOnlyList<ApprovalRequest> pending = await approvals
-                .QueryPendingAsync(http.TenantId(), assignees, Math.Clamp(limit ?? 50, 1, 200), cancellationToken)
+                .QueryPendingAsync(http.CallerTenant(), assignees, Math.Clamp(limit ?? 50, 1, 200), cancellationToken)
                 .ConfigureAwait(false);
 
             return Results.Ok(new { items = pending.Select(a => a.ToDto()) });
         });
 
         app.MapGet("/approvals/{approvalId}", async (
-            string approvalId, IApprovalStore approvals, CancellationToken cancellationToken) =>
+            string approvalId, HttpContext http, IApprovalStore approvals, CancellationToken cancellationToken) =>
         {
             ApprovalRequest? approval = await approvals.GetAsync(approvalId, cancellationToken).ConfigureAwait(false);
-            return approval is null ? Results.NotFound() : Results.Ok(approval.ToDto());
+            return approval is null || !string.Equals(approval.TenantId, http.CallerTenant(), StringComparison.Ordinal)
+                ? Results.NotFound()
+                : Results.Ok(approval.ToDto());
         });
 
         app.MapPost("/approvals/{approvalId}/decision", async (
@@ -604,7 +678,7 @@ public static class Endpoints
                 Decision = outcome,
                 Comment = body!.Comment,
                 ModifiedInput = body.ModifiedInput
-            }, http.User, cancellationToken).ConfigureAwait(false);
+            }, http.User, http.CallerTenant(), cancellationToken).ConfigureAwait(false);
 
             return result.Kind switch
             {
@@ -620,6 +694,78 @@ public static class Endpoints
             };
         });
 
+    }
+
+    private static void MapStart(IEndpointRouteBuilder app)
+    {
+        app.MapPost("/workflows/{name}/instances", async (
+            string name,
+            string? version,
+            StartInstanceRequest body,
+            HttpContext http,
+            IInstanceLauncher launcher,
+            CancellationToken cancellationToken) =>
+        {
+            string tenantId = http.CallerTenant();
+            string? idempotencyKey = http.Request.Headers["Idempotency-Key"].FirstOrDefault();
+
+            // The initiator is whoever is authenticated, whatever the body says: segregation of duties
+            // compares approvers with it, so a caller must not be able to name somebody else.
+            StartInstanceRequest request = body ?? new StartInstanceRequest();
+            if (http.User?.Identity?.IsAuthenticated == true)
+            {
+                request = request with
+                {
+                    InitiatorId = http.User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value
+                                  ?? http.User.FindFirst("sub")?.Value
+                                  ?? http.User.Identity?.Name
+                };
+            }
+
+            StartResult result = await launcher
+                .StartAsync(name, version, request, tenantId, idempotencyKey, cancellationToken)
+                .ConfigureAwait(false);
+
+            switch (result.Kind)
+            {
+                case StartResultKind.UnknownWorkflow:
+                    return Results.Problem(
+                        title: "Unknown workflow",
+                        detail: $"No workflow named '{name}'{(version is null ? "" : $" at version '{version}'")} is registered.",
+                        statusCode: StatusCodes.Status404NotFound);
+
+                case StartResultKind.InvalidContext:
+                    return Results.ValidationProblem(result.Errors!.ToDictionary(kv => kv.Key, kv => kv.Value));
+
+                case StartResultKind.Duplicate:
+                    // Idempotent replay returns the original instance rather than creating a second.
+                    return Results.Accepted(
+                        $"/instances/{result.Instance!.InstanceId}", result.Instance.ToDto());
+
+                default:
+                    break;
+            }
+
+            string? prefer = http.Request.Headers["Prefer"].FirstOrDefault();
+            if (PreferParser.TryGetWait(prefer, out int wait))
+            {
+                WorkflowInstance? completed = await launcher.WaitForTerminalAsync(
+                    result.Instance!.InstanceId, TimeSpan.FromSeconds(Math.Min(wait, 60)), cancellationToken)
+                    .ConfigureAwait(false);
+
+                if (completed is not null)
+                {
+                    return Results.Ok(completed.ToDto());
+                }
+            }
+
+            return Results.Accepted($"/instances/{result.Instance!.InstanceId}", result.Instance.ToDto());
+        });
+
+    }
+
+    private static void MapDomainEvents(IEndpointRouteBuilder app)
+    {
         // Publishes a domain message from outside the engine, so an external system can start or
         // resume a workflow without knowing which one is listening. Scoped Local by default: crossing
         // the service boundary is something a caller asks for, not something an endpoint decides.
@@ -675,7 +821,7 @@ public static class Endpoints
                 PayloadJson = body.Payload?.GetRawText() ?? "{}",
                 Scope = scope,
                 CorrelationKey = body.CorrelationKey,
-                TenantId = http.TenantId()
+                TenantId = http.CallerTenant()
             };
 
             await broker.PublishAsync(message, cancellationToken).ConfigureAwait(false);
@@ -694,11 +840,12 @@ public static class Endpoints
             [FromQuery] long? to,
             [FromQuery] int? limit,
             [FromQuery] string? types,
+            HttpContext http,
             IInstanceStore instances,
             IEventStore store,
             CancellationToken cancellationToken) =>
         {
-            WorkflowInstance? instance = await instances.GetAsync(id, cancellationToken).ConfigureAwait(false);
+            WorkflowInstance? instance = await instances.ForCallerAsync(id, http, cancellationToken).ConfigureAwait(false);
             if (instance is null)
             {
                 return Results.NotFound();
@@ -736,6 +883,10 @@ public static class Endpoints
             });
         });
 
+    }
+
+    private static void MapSubscriptions(IEndpointRouteBuilder app)
+    {
         // What is listening, and what is waiting. An instance parked on an event with no visible
         // reason is the worst version of this feature.
         app.MapGet("/subscriptions", async (
@@ -775,7 +926,14 @@ public static class Endpoints
                 Limit = Math.Clamp(limit ?? 50, 1, 200)
             }, cancellationToken).ConfigureAwait(false);
 
-            return Results.Ok(new { items = items.Select(s => s.ToDto()) });
+            // The caller's tenant's subscriptions, and the host's own triggers, which belong to none.
+            string tenant = http.CallerTenant();
+            return Results.Ok(new
+            {
+                items = items
+                    .Where(s => s.TenantId is null || string.Equals(s.TenantId, tenant, StringComparison.Ordinal))
+                    .Select(s => s.ToDto())
+            });
         });
     }
 
@@ -942,8 +1100,249 @@ public static class Endpoints
             title: "Invalid state for this action", detail: result.Detail, statusCode: StatusCodes.Status409Conflict)
     };
 
+    /// <summary>The tenant of a request as Prism AI Workflow 1.0 read it: the header over the claim.</summary>
+    [Obsolete("Use CallerTenant, which takes the claim over the header and honours WorkflowApiOptions.")]
     public static string TenantId(this HttpContext http)
-        => http.Request.Headers["X-Tenant-Id"].FirstOrDefault()
-           ?? http.User?.FindFirst("tenant_id")?.Value
+        => http.Request.Headers[WorkflowApiOptions.TenantHeader].FirstOrDefault()
+           ?? http.User?.FindFirst(WorkflowApiOptions.TenantClaim)?.Value
            ?? Tenancy.Default;
+
+    /// <summary>
+    /// The caller's tenant, as the route group resolved it: the <c>tenant_id</c> claim; the
+    /// <c>X-Tenant-Id</c> header only where no claim is present and the host allowed it; else the
+    /// default tenant.
+    /// </summary>
+    public static string CallerTenant(this HttpContext http)
+    {
+        ArgumentNullException.ThrowIfNull(http);
+        return http.Items.TryGetValue(TenantScopeFilter.ItemKey, out object? tenant) && tenant is string resolved
+            ? resolved
+            : TenantScopeFilter.Resolve(http, new WorkflowApiOptions());
+    }
+
+    /// <summary>The instance when it is the caller's tenant's; another tenant's reads as absent.</summary>
+    internal static async ValueTask<WorkflowInstance?> ForCallerAsync(
+        this IInstanceStore instances, string instanceId, HttpContext http, CancellationToken cancellationToken)
+    {
+        WorkflowInstance? instance = await instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        return instance is not null && string.Equals(instance.TenantId, http.CallerTenant(), StringComparison.Ordinal)
+            ? instance
+            : null;
+    }
+
+    public static IResult ToHttpResult(this ErasureResult result) => result.Kind switch
+    {
+        ErasureResultKind.Erased => Results.Ok(new { removed = result.Removed, total = result.Total }),
+        ErasureResultKind.NotFound => Results.NotFound(),
+        ErasureResultKind.Running => Results.Problem(
+            title: "Instance is running", detail: result.Detail, statusCode: StatusCodes.Status409Conflict),
+        _ => Results.Problem(
+            title: "Erasure is not supported by a registered store", detail: result.Detail,
+            statusCode: StatusCodes.Status501NotImplemented)
+    };
+
+    private static void MapAdministration(IEndpointRouteBuilder app, WorkflowApiOptions options)
+    {
+        // Erasure on request, for one instance of the caller's tenant.
+        app.MapDelete("/instances/{id}", async (
+            string id, HttpContext http, IInstanceEraser eraser, CancellationToken cancellationToken) =>
+        {
+            if (!Allowed(http, options, options.ErasePermission))
+            {
+                return Results.Problem(title: "Not permitted", detail: $"Erasing an instance needs '{options.ErasePermission}'.",
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            return (await eraser.EraseInstanceAsync(id, http.CallerTenant(), ActorOf(http), cancellationToken).ConfigureAwait(false))
+                .ToHttpResult();
+        });
+
+        // Erasure of a whole tenant: offboarding. Only the caller's own tenant, and only with the permission.
+        app.MapDelete("/tenants/{tenantId}", async (
+            string tenantId, HttpContext http, IInstanceEraser eraser, CancellationToken cancellationToken) =>
+        {
+            if (!Allowed(http, options, options.TenantErasePermission))
+            {
+                return Results.Problem(title: "Not permitted", detail: $"Erasing a tenant needs '{options.TenantErasePermission}'.",
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            if (!string.Equals(tenantId, http.CallerTenant(), StringComparison.Ordinal) && !options.AllowCrossTenantErasure)
+            {
+                return Results.NotFound();
+            }
+
+            if (!Tenancy.CanOwnInstance(tenantId))
+            {
+                return Results.ValidationProblem(new Dictionary<string, string[]>
+                {
+                    ["tenantId"] = [$"'{tenantId}' is not a tenant."]
+                });
+            }
+
+            return (await eraser.EraseTenantAsync(tenantId, ActorOf(http), cancellationToken).ConfigureAwait(false)).ToHttpResult();
+        });
+    }
+
+    /// <summary>
+    /// A development host mapped anonymously lets an anonymous caller through; otherwise the permission is
+    /// required of an authenticated caller.
+    /// </summary>
+    private static bool Allowed(HttpContext http, WorkflowApiOptions options, string? permission)
+    {
+        bool authenticated = http.User?.Identity?.IsAuthenticated == true;
+        return permission is not { Length: > 0 }
+               || (!authenticated && options.AllowAnonymous && options.AuthorizationPolicy is null)
+               || (authenticated && ApprovalCoordinator.HoldsPermission(http.User!, permission));
+    }
+
+    private static string ActorOf(HttpContext http)
+        => http.User?.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value
+           ?? http.User?.FindFirst("sub")?.Value
+           ?? http.User?.Identity?.Name
+           ?? "anonymous";
+}
+
+/// <summary>The route groups of the HTTP API, mapped separately.</summary>
+[Flags]
+public enum WorkflowApiGroups
+{
+    None = 0,
+
+    /// <summary>Read instances: the catalog, instances, their state, logs, checkpoints, requests and graph.</summary>
+    Instances = 1,
+
+    /// <summary>Start, cancel, rerun, retry, suspend and resume instances, and answer their requests.</summary>
+    Control = 2,
+
+    /// <summary>The approval queue, one approval, and decisions.</summary>
+    Approvals = 4,
+
+    /// <summary>Read and write a tenant's gate policies.</summary>
+    NodeConfiguration = 8,
+
+    /// <summary>The event stream, the event history, and publishing a domain event.</summary>
+    Events = 16,
+
+    /// <summary>Metrics and domain-event subscriptions.</summary>
+    Diagnostics = 32,
+
+    /// <summary>Erasure of an instance and of a tenant.</summary>
+    Administration = 64,
+
+    /// <summary>What Prism AI Workflow 1.0 mapped: every group but administration.</summary>
+    Legacy = Instances | Control | Approvals | NodeConfiguration | Events | Diagnostics,
+
+    All = Legacy | Administration
+}
+
+/// <summary>Options of <see cref="Endpoints.MapWorkflowApi(IEndpointRouteBuilder, WorkflowApiGroups, string?, Action{WorkflowApiOptions}?)"/>.</summary>
+public sealed class WorkflowApiOptions
+{
+    public const string TenantClaim = "tenant_id";
+    public const string TenantHeader = "X-Tenant-Id";
+
+    /// <summary>The host's authorisation policy, required by every route.</summary>
+    public string? AuthorizationPolicy { get; set; }
+
+    /// <summary>Lets the routes be mapped with no policy. For a development host only.</summary>
+    public bool AllowAnonymous { get; set; }
+
+    /// <summary>
+    /// Honours <c>X-Tenant-Id</c> for a request that carries no <c>tenant_id</c> claim. Off by default:
+    /// a header is the caller's say-so, a claim the host's.
+    /// </summary>
+    public bool AllowTenantHeader { get; set; }
+
+    /// <summary>Restores the order of 1.0, where the header wins over the claim.</summary>
+    [Obsolete("Lets an authenticated caller choose another tenant by header. Restores the 1.0 order for one major version.")]
+    public bool HeaderOverridesClaim { get; set; }
+
+    /// <summary>What a caller must hold to erase an instance.</summary>
+    public string? ErasePermission { get; set; } = "prism.workflow.erase";
+
+    /// <summary>What a caller must hold to erase a tenant.</summary>
+    public string? TenantErasePermission { get; set; } = "prism.workflow.erase-tenant";
+
+    /// <summary>Lets a caller erase a tenant other than its own, for an operator console.</summary>
+    public bool AllowCrossTenantErasure { get; set; }
+}
+
+/// <summary>Resolves the caller's tenant and runs the route in its <see cref="TenantScope"/>.</summary>
+internal sealed class TenantScopeFilter(WorkflowApiOptions options) : IEndpointFilter
+{
+    public const string ItemKey = "prism.workflow.tenant";
+
+    public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        HttpContext http = context.HttpContext;
+        string tenant = Resolve(http, options);
+        http.Items[ItemKey] = tenant;
+
+        // The all-tenants scope owns no instance; a caller that names it acts for the host, which is the
+        // system scope. Only a host that lets it through its policy gets here.
+        using IDisposable scope = Tenancy.IsAllTenants(tenant)
+            ? TenantScope.BeginSystem("http: all-tenants caller")
+            : TenantScope.Begin(tenant);
+        return await next(context).ConfigureAwait(false);
+    }
+
+    public static string Resolve(HttpContext http, WorkflowApiOptions options)
+    {
+        string? claim = http.User?.FindFirst(WorkflowApiOptions.TenantClaim)?.Value;
+        string? header = http.Request.Headers[WorkflowApiOptions.TenantHeader].FirstOrDefault();
+
+#pragma warning disable CS0618 // the compatibility order is read here, and only here
+        if (options.HeaderOverridesClaim && header is { Length: > 0 })
+        {
+            return header;
+        }
+#pragma warning restore CS0618
+
+        if (claim is { Length: > 0 })
+        {
+            return claim;
+        }
+
+        return options.AllowTenantHeader && header is { Length: > 0 } ? header : Tenancy.Default;
+    }
+}
+
+/// <summary>Counts the live streams this process serves per instance.</summary>
+internal static class SseSubscribers
+{
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> Counts = new(StringComparer.Ordinal);
+
+    public static IDisposable? TryEnter(string instanceId, int max)
+    {
+        int now = Counts.AddOrUpdate(instanceId, 1, (_, count) => count + 1);
+        if (max > 0 && now > max)
+        {
+            Leave(instanceId);
+            return null;
+        }
+
+        return new Slot(instanceId);
+    }
+
+    private static void Leave(string instanceId)
+    {
+        if (Counts.AddOrUpdate(instanceId, 0, (_, count) => count - 1) <= 0)
+        {
+            Counts.TryRemove(KeyValuePair.Create(instanceId, 0));
+        }
+    }
+
+    private sealed class Slot(string instanceId) : IDisposable
+    {
+        private int _left;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _left, 1) == 0)
+            {
+                Leave(instanceId);
+            }
+        }
+    }
 }

@@ -23,7 +23,13 @@ public class HostCompositionTests
         services.AddLogging();
         compose(services.AddWorkflowHost());
         await using ServiceProvider provider = services.BuildServiceProvider();
-        return [.. provider.GetServices<IHostedService>().Select(service => service.GetType().Name)];
+        // The background services only: the start-up check of the model node runs once and holds nothing.
+        return
+        [
+            .. provider.GetServices<IHostedService>()
+                .Where(service => service is not ModelNodeStartupCheck)
+                .Select(service => service.GetType().Name)
+        ];
     }
 
     [Fact]

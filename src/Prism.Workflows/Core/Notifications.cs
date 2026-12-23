@@ -149,12 +149,13 @@ public sealed class NotificationPublisher : INotificationSink, IAsyncDisposable
                 // Stream-only events reach live subscribers and leave no record; log-only events do
                 // the reverse. Each destination takes the subset that named it.
                 EventEnvelope[] durable = [.. batch.Where(e => e.Delivery != EventDeliveryMode.StreamOnly)];
-                if (durable.Length > 0)
-                {
-                    await _store.AppendBatchAsync(durable, cancellationToken).ConfigureAwait(false);
-                }
+                IReadOnlyList<EventEnvelope> stored = durable.Length > 0
+                    ? await _store.AppendAndAssignAsync(durable, cancellationToken).ConfigureAwait(false)
+                    : [];
 
-                EventEnvelope[] streamed = [.. batch.Where(e => e.Delivery != EventDeliveryMode.LogOnly)];
+                // The bus carries the sequences the store assigned, so a live subscriber's ids are the
+                // stored ones. Stream-only events keep their place in the batch and take none.
+                EventEnvelope[] streamed = [.. Merge(batch, durable, stored).Where(e => e.Delivery != EventDeliveryMode.LogOnly)];
                 if (_bus is not null && streamed.Length > 0)
                 {
                     await _bus.PublishBatchAsync(streamed, cancellationToken).ConfigureAwait(false);
@@ -164,6 +165,23 @@ public sealed class NotificationPublisher : INotificationSink, IAsyncDisposable
         catch (OperationCanceledException)
         {
             // shutdown
+        }
+    }
+
+    /// <summary>The batch in its order, each durable event replaced by the event as stored.</summary>
+    internal static IEnumerable<EventEnvelope> Merge(
+        IReadOnlyList<EventEnvelope> batch, IReadOnlyList<EventEnvelope> durable, IReadOnlyList<EventEnvelope> stored)
+    {
+        int next = 0;
+        foreach (EventEnvelope envelope in batch)
+        {
+            if (envelope.Delivery == EventDeliveryMode.StreamOnly || next >= stored.Count || durable.Count != stored.Count)
+            {
+                yield return envelope;
+                continue;
+            }
+
+            yield return stored[next++];
         }
     }
 
@@ -201,16 +219,20 @@ public sealed class DirectNotificationSink : INotificationSink
     {
         ArgumentNullException.ThrowIfNull(envelope);
         EventEnvelope redacted = envelope with { PayloadJson = _redaction.RedactBody(envelope.PayloadJson) };
-        EventEnvelope[] batch = [redacted];
 
+        // The store assigns the sequence; what reaches live subscribers is the event as stored.
         if (redacted.Delivery != EventDeliveryMode.StreamOnly)
         {
-            await _store.AppendBatchAsync(batch, cancellationToken).ConfigureAwait(false);
+            IReadOnlyList<EventEnvelope> stored = await _store.AppendAndAssignAsync([redacted], cancellationToken).ConfigureAwait(false);
+            if (stored.Count == 1)
+            {
+                redacted = stored[0];
+            }
         }
 
         if (_bus is not null && redacted.Delivery != EventDeliveryMode.LogOnly)
         {
-            await _bus.PublishBatchAsync(batch, cancellationToken).ConfigureAwait(false);
+            await _bus.PublishBatchAsync([redacted], cancellationToken).ConfigureAwait(false);
         }
     }
 }

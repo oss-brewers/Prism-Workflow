@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Prism.Workflows.Messaging.PostgreSql</RootNamespace>
+    <AssemblyName>Prism.Workflows.Messaging.PostgreSql</AssemblyName>
+  </PropertyGroup>
+
+  <PropertyGroup Label="Package">
+    <IsPackable>true</IsPackable>
+    <PackageId>PrismAI.Workflow.Messaging.PostgreSql</PackageId>
+    <Version>1.0.0</Version>
+    <Title>Prism AI Workflow - PostgreSQL messaging</Title>
+    <Authors>OSS Brewers</Authors>
+    <Company>oss-brewers</Company>
+    <Product>Prism AI Workflow</Product>
+    <Description>
+      Messaging for Prism AI Workflow over PostgreSQL alone: the control channel and the live-event backplane over
+      LISTEN and NOTIFY, transient events included, and a distributed domain-event broker with competing consumers,
+      replay and dead letters. A deployment of several replicas needs PostgreSQL and nothing else.
+    </Description>
+    <PackageTags>workflow;agent-framework;messaging;postgresql;listen-notify;sse;pubsub;dotnet</PackageTags>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/oss-brewers/Prism-Workflow</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/oss-brewers/Prism-Workflow</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>icon.png</PackageIcon>
+    <PackageReleaseNotes>See https://github.com/oss-brewers/Prism-Workflow/blob/master/CHANGELOG.md</PackageReleaseNotes>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+    <Copyright>Copyright (c) 2026 OSS Brewers</Copyright>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="\" />
+    <None Include="../../assets/icon.png" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Prism.Workflows.Stores.PostgreSql/Prism.Workflows.Stores.PostgreSql.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Prism.Workflows.PostgreSqlTests" />
+  </ItemGroup>
+</Project>

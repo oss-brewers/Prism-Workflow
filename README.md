@@ -3,8 +3,8 @@
 [![CI](https://github.com/oss-brewers/Prism-Workflow/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/oss-brewers/Prism-Workflow/actions/workflows/ci.yml)
 [![Container](https://github.com/oss-brewers/Prism-Workflow/actions/workflows/container.yml/badge.svg?branch=master)](https://github.com/oss-brewers/Prism-Workflow/actions/workflows/container.yml)
 [![NuGet](https://img.shields.io/nuget/vpre/PrismAI.Workflow?logo=nuget&label=nuget)](https://www.nuget.org/packages/PrismAI.Workflow)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/download/dotnet/10.0)
-[![Agent Framework 1.28.0](https://img.shields.io/badge/Agent%20Framework-1.28.0-0078D4)](https://www.nuget.org/packages/Microsoft.Agents.AI.Workflows/1.28.0)
+[![.NET 11](https://img.shields.io/badge/.NET-11.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/download/dotnet/11.0)
+[![Agent Framework 1.29.0](https://img.shields.io/badge/Agent%20Framework-1.29.0-0078D4)](https://www.nuget.org/packages/Microsoft.Agents.AI.Workflows/1.29.0)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 Prism AI Workflow is a .NET workflow runtime and HTTP host for durable, observable workflow instances. It provides workflow version resolution, bounded concurrency, retries, checkpoints, approvals, event history, server-sent events, a topic event broker for event-driven pipelines, cancellation, reruns, and redacted audit/logging surfaces.
@@ -30,12 +30,14 @@ dotnet add package PrismAI.Workflow.Testing
 The infrastructure adapters are published too, one package each, so a host can swap the in-memory defaults for durable, shared infrastructure without building them itself:
 
 ```bash
+dotnet add package PrismAI.Workflow.Stores.PostgreSql   # PostgreSQL stores, migrations, row-level security
+dotnet add package PrismAI.Workflow.Messaging.PostgreSql # control channel, SSE backplane, broker over LISTEN/NOTIFY
 dotnet add package PrismAI.Workflow.Stores.SqlServer    # SQL Server stores over EF Core
 dotnet add package PrismAI.Workflow.Cache.Redis         # cache, SSE backplane, control channel
 dotnet add package PrismAI.Workflow.Messaging.RabbitMQ  # topic-exchange event broker
 ```
 
-All five packages share one version. `Prism.Workflows.Service`, the reference host, is not published.
+All seven packages share one version. With the two PostgreSQL packages, a deployment of several replicas needs PostgreSQL and nothing else. `Prism.Workflows.Service`, the reference host, is not published.
 
 | Workflow | Trigger | What it does |
 | --- | --- | --- |
@@ -46,7 +48,7 @@ nuget.org versions are permanent, so nothing is published per commit. A prerelea
 
 ## Requirements
 
-- .NET 10 SDK
+- .NET 11 SDK
 - Access to the configured NuGet feeds in `nuget.config`
 
 ## Quick Start
@@ -142,14 +144,26 @@ WebApplicationBuilder builder = WebApplication.CreateBuilder(args);
 
 builder.Services
     .AddWorkflowHost(builder.Configuration)   // runtime, stores, API services
-    .AddBuiltInMiddleware()                   // OpenTelemetry, request logging, LLM drift
+    .AddBuiltInMiddleware()                   // OpenTelemetry, request logging (LLM drift: frozen, off by default)
     .AddBackgroundServices()                  // dispatcher, expiry sweeper, retention, drain
     .AddWorkflow<OrderWorkflow>();
 
 WebApplication app = builder.Build();
-app.MapWorkflowApi();
+app.UseAuthentication();
+app.UseAuthorization();
+app.MapWorkflowApi(WorkflowApiGroups.All, authorizationPolicy: "workflow-callers");
 app.Run();
 ```
+
+The component adds no authentication: the host authenticates and names the policy every route requires, and
+mapping with no policy is refused unless `WorkflowApiOptions.AllowAnonymous` says the host is a development host.
+The caller's tenant is its `tenant_id` claim, and every route that takes an identifier answers 404 for another
+tenant's instance or approval. Map only the groups you want — `WorkflowApiGroups.Approvals | WorkflowApiGroups.Instances`
+exposes the approval queue and instance reads without start, rerun, diagnostics or subscriptions.
+
+For a shared database, add `.AddPostgreSqlStores(connectionString)` and `.AddPostgreSqlMessaging()`, and run
+`WorkflowMigrator` once per release under an owner role. Every store call then needs a tenant scope, which the
+runtime sets on every path it takes; code of your own that calls a store directly enters `TenantScope.Begin(tenant)`.
 
 `AddWorkflowHost` registers every store behind `TryAdd`, so anything you register first wins. `AddBackgroundServices` is what actually executes instances — without it, instances are created and stay `Pending`, unless a start sets `ClaimImmediately`. `AddBackgroundServices(s => s.Retention = false)` and the like switch single services off, for processes with roles.
 
@@ -212,7 +226,7 @@ public sealed class CanvasCatalog(ICanvasStore canvases, ICanvasCompiler compile
 | Resolution order | A definition registered at start-up wins, then a definition already held, then the sources in registration order |
 | No version asked | Goes to the source every time, because only it knows when "current" moves; that version is then served from the registry's copy |
 | Tenant-private | A definition with a `TenantId` is held apart and never served to another tenant; to them it does not exist (`404`) |
-| Caching | Up to `WorkflowHost:Registry:ResolvedCapacity` definitions per replica (default 1,024), least recently used out. Concurrent first lookups share one trip to the source |
+| Caching | Up to `Prism:Workflow:Registry:ResolvedCapacity` definitions per replica (default 1,024), least recently used out. Concurrent first lookups share one trip to the source |
 | Source returns null | Start returns `404`; a run whose version has gone is dead-stopped |
 | Source throws | Start fails with nothing created; a run is rescheduled with the ordinary retry backoff |
 | Refused answers | A wrong name, a wrong or missing version, an invalid notification name, or a domain-event trigger (triggers are start-up only) |
@@ -469,7 +483,7 @@ that route rather than holding open a stream that will never produce anything, b
 stream is indistinguishable from a stalled run.
 
 An `LlmExecutor` emits one `llm.completed` per call carrying model, prompt version, tokens, cost,
-latency and finish reason. Streamed tokens (`llm.delta`, opt-in per node via `StreamDeltas`) are
+latency and finish reason, the tokens and cost as Prism Gateway reported them (`usageSource: "gateway"`). Streamed tokens (`llm.delta`, opt-in per node via `StreamDeltas`) are
 **transient**: fanned out live, never stored, and written without an SSE `id:`, so a reconnecting
 client never waits for a chunk that no longer exists.
 
@@ -625,9 +639,9 @@ Read the record back through `GET /workflows/{name}/instances/{id}/state`. Every
 appears whether or not anything has been recorded into it, so a run in progress shows what is still
 outstanding as readily as what is done.
 
-The framework default is `InMemoryAuditRecordStore`. `Prism.Workflows.Service` displaces it with an EF
-Core SQLite store via `AddSqliteAuditRecords(configuration)`, configured under
-`Prism:AuditRecords:ConnectionString`.
+The framework default is `InMemoryAuditRecordStore`. A store package displaces it with a store in its own
+database — `AddPostgreSqlStores` and `AddSqlServerStores` both do — so one backup of one database holds
+everything a host wrote.
 
 A runnable example ships in the host at
 [`src/Prism.Workflows.Service/Workflows/ExampleOrder`](src/Prism.Workflows.Service/Workflows/ExampleOrder) —
@@ -683,25 +697,39 @@ The default host uses in-memory instance, event, log, approval, checkpoint, blob
 
 Set `Prism:SqlServer:ConnectionString` to enable the EF Core SQL Server stores and `Prism:Redis:ConnectionString` to enable Redis Streams, control messages, and the cross-service event broker. `AddPrism` keeps the in-memory stores and the in-process broker when these settings are absent.
 
-`Prism:Llm:Pricing` turns token counts into cost on `llm.completed` and into a drift signal:
+`Prism:PostgreSql:ConnectionString` (or `Prism:SqlServer:ConnectionString`) puts every store of the
+reference host, audit records included, in that database; `Prism:PostgreSql:MigrateOnStart` applies the
+schema's migrations at start-up. Options bind from `Prism:Workflow:`; the old `WorkflowHost:` section and the
+`Prism:Llm:` keys are still read for one major version, each with a warning.
 
-```json
-{
-  "Prism": {
-    "Llm": {
-      "Pricing": {
-        "claude-sonnet-5": { "InputPerMillion": 3.00, "OutputPerMillion": 15.00 }
-      }
-    }
-  }
-}
+### Models: Prism Gateway
+
+The model node (`LlmExecutor`, and the `llm` node of a workflow document) takes its client from
+[Prism Gateway](../Prism-Gateway/README.md): for each call it asks `IModelGateway` for a client for the
+instance's tenant, the feature `workflow.node`, and the instance and the node as tags. The gateway holds the
+model policy, quotas, prices and the usage ledger, so a workflow's model call is in the ledger under its
+instance, and `llm.completed` carries the gateway's token counts and cost. A document names its model as a
+model reference `connection/model`, or as a gateway route when the name has no slash.
+
+```csharp
+services.AddPrismGateway(configuration)   // PrismAI.Gateway: reads Prism:Gateway
+    .AddOpenAI()                          // PrismAI.Gateway.Providers.OpenAI, .Anthropic, .Ollama
+    .AddOllama();
+services.AddWorkflowHost(configuration);  // the model node finds IModelGateway in the services
 ```
 
-A model with no entry reports `null` rather than zero, and unpriced samples are excluded from the cost baseline — "we do not know" and "it was free" are different facts, and conflating them would mask a later cost rise.
+The library references `PrismAI.Gateway.Abstractions` only. The reference host registers the gateway and its
+OpenAI, Anthropic, OpenAI-compatible and Ollama providers when the `Prism:Gateway` section is configured.
+Until Prism Gateway is published its packages come from `../Prism-Gateway/build/local-feed`: run
+`./build/gateway-feed.ps1` once on a clean clone, before the first restore.
 
-`Prism:AuditRecords:ConnectionString` points the SQLite audit-record store at its database file and
-defaults to `Data Source=./data/prism-audit.db`. The directory is created and the migrations applied
-at startup.
+With no gateway registered, a host that registers an `IChatClientResolver` or a single `IChatClient` keeps
+working, with a warning at start-up, until the next major version; with none of the three, a document with a
+model node stops the start with the fix in the message. The node's own price table
+(`Prism:Workflow:Llm:Pricing`, formerly `Prism:Llm:Pricing`) is obsolete, receives no new entry, and is read
+only on that resolver path; a configuration that sets it still starts, with a warning. The drift middleware is
+frozen and off unless `Prism:Workflow:Drift:Enabled` is set; a governed model call is an agent node of
+Prism-Agents. Both are removed in 2.0.0.
 
 ## Project Layout
 

@@ -165,6 +165,7 @@ public static class DslDocumentReader
             InputSchema = node["input"]?.DeepClone(),
             OutputSchema = node["output"]?.DeepClone(),
             Gate = ReadGate(node["gate"] as JsonObject, $"{pointer}/gate"),
+            Ungated = Bool(node, "ungated") ?? false,
             Notify = ReadNotify(node["notify"] as JsonObject, $"{pointer}/notify")
         };
     }
@@ -188,6 +189,8 @@ public static class DslDocumentReader
             ExpiresAfter = Duration(Str(gate, "expiresAfter")) ?? TimeSpan.FromHours(24),
             OnExpiryAction = expiry is null ? "deadStop" : Str(expiry, "action") ?? "deadStop",
             EscalateTo = expiry is null ? [] : StrList(expiry["assignTo"]),
+            EscalationWindow = Duration(Str(gate, "escalationWindow")),
+            OnRejection = Str(gate, "onRejection") ?? "deadStop",
             AllowModification = Bool(gate, "allowModification") ?? false,
             RequireSegregationOfDuties = Bool(gate, "requireSegregationOfDuties") ?? false,
             Locked = Bool(gate, "locked") ?? false,

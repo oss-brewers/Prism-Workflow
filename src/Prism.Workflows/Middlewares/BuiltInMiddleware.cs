@@ -12,6 +12,29 @@ public static class Telemetry
 
     public static ActivitySource ActivitySource { get; } = new(SourceName);
     public static Meter Meter { get; } = new(SourceName);
+
+    /// <summary>The suite's attribute for the tenant an operation acts for.</summary>
+    public const string TenantIdAttribute = "prism.tenant.id";
+
+    /// <summary>The suite's attribute for the run: the instance's correlation id, or its own id.</summary>
+    public const string RunIdAttribute = "prism.run.id";
+
+    private static readonly AsyncLocal<string?> CurrentRun = new();
+
+    /// <summary>The run of the operation in progress, set by the runner for everything a run does.</summary>
+    public static string? CurrentRunId => CurrentRun.Value;
+
+    internal static IDisposable BeginRun(string runId)
+    {
+        string? previous = CurrentRun.Value;
+        CurrentRun.Value = runId;
+        return new Restore(previous);
+    }
+
+    private sealed class Restore(string? previous) : IDisposable
+    {
+        public void Dispose() => CurrentRun.Value = previous;
+    }
 }
 
 /// <summary>Outermost middleware: one span and one duration measurement per executor invocation.</summary>
@@ -48,6 +71,8 @@ public sealed class OpenTelemetryExecutorMiddleware : IExecutorMiddleware
         activity?.SetTag("executor.id", context.Descriptor.ExecutorId);
         activity?.SetTag("executor.type", context.Descriptor.ExecutorType.Name);
         activity?.SetTag("executor.mode", context.Descriptor.Mode.ToString());
+        activity?.SetTag(Telemetry.TenantIdAttribute, Abstractions.TenantScope.CurrentTenant);
+        activity?.SetTag(Telemetry.RunIdAttribute, Telemetry.CurrentRunId);
 
         long start = Stopwatch.GetTimestamp();
         try
@@ -104,6 +129,8 @@ public sealed class OpenTelemetryWorkflowMiddleware : IWorkflowMiddleware
         activity?.SetTag("workflow.version", context.WorkflowVersion);
         activity?.SetTag("workflow.attempt", context.Attempt);
         activity?.SetTag("workflow.tenant_id", context.TenantId);
+        activity?.SetTag(Telemetry.TenantIdAttribute, context.TenantId);
+        activity?.SetTag(Telemetry.RunIdAttribute, context.RunId ?? context.InstanceId);
 
         long start = Stopwatch.GetTimestamp();
         try

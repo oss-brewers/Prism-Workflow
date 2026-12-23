@@ -31,39 +31,67 @@ public enum RerunMode
     Resume
 }
 
+/// <summary>Operator and in-process control of instances.</summary>
+/// <remarks>
+/// Every action takes the caller's tenant. An instance of another tenant is refused with
+/// <see cref="ControlResultKind.NotFound"/>, the answer an instance that does not exist gets, so that a
+/// caller cannot learn that it exists. A null tenant is the system scope, which may act on any
+/// instance. The overloads without a tenant are kept for one major version: they use the tenant of the
+/// ambient <see cref="TenantScope"/>, and check none outside one.
+/// </remarks>
 public interface IInstanceControl
 {
-    Task<ControlResult> CancelAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken);
+    Task<ControlResult> CancelAsync(string instanceId, string? reason, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken);
 
-    Task<ControlResult> RestartAsync(string instanceId, JsonElement? context, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken);
+    Task<ControlResult> RestartAsync(string instanceId, JsonElement? context, string? reason, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken);
 
-    Task<ControlResult> ResumeAsync(string instanceId, string? fromCheckpointId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken);
+    Task<ControlResult> ResumeAsync(string instanceId, string? fromCheckpointId, string? reason, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken);
 
-    Task<ControlResult> RetryNowAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken);
+    Task<ControlResult> RetryNowAsync(string instanceId, string? reason, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken);
 
-    Task<ControlResult> SuspendAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken);
+    Task<ControlResult> SuspendAsync(string instanceId, string? reason, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken);
 
-    Task<ControlResult> ResumeSuspendedAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken);
+    Task<ControlResult> ResumeSuspendedAsync(string instanceId, string? reason, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken);
 
-    /// <summary>
-    /// Answers a request the instance's run raised through a request port. The answer is stored and
-    /// the instance woken; whichever replica claims it next resumes the run from the checkpoint that
-    /// holds the request and hands it the answer.
-    /// </summary>
-    /// <remarks>
-    /// Single-winner: a second answer to the same request changes nothing and returns
-    /// <see cref="ControlResultKind.AlreadyAnswered"/>. An answer is bound to the type the port
-    /// expects when the run takes it, not here; one that does not bind fails the run as any executor
-    /// failure would.
-    /// </remarks>
     Task<ControlResult> RespondAsync(
-        string instanceId, string requestId, JsonElement response, ClaimsPrincipal? user, CancellationToken cancellationToken);
+        string instanceId, string requestId, JsonElement response, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    Task<ControlResult> CancelAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => CancelAsync(instanceId, reason, user, TenantScope.CurrentTenant, cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    Task<ControlResult> RestartAsync(string instanceId, JsonElement? context, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => RestartAsync(instanceId, context, reason, user, TenantScope.CurrentTenant, cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    Task<ControlResult> ResumeAsync(string instanceId, string? fromCheckpointId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => ResumeAsync(instanceId, fromCheckpointId, reason, user, TenantScope.CurrentTenant, cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    Task<ControlResult> RetryNowAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => RetryNowAsync(instanceId, reason, user, TenantScope.CurrentTenant, cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    Task<ControlResult> SuspendAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => SuspendAsync(instanceId, reason, user, TenantScope.CurrentTenant, cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    Task<ControlResult> ResumeSuspendedAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => ResumeSuspendedAsync(instanceId, reason, user, TenantScope.CurrentTenant, cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    Task<ControlResult> RespondAsync(
+        string instanceId, string requestId, JsonElement response, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => RespondAsync(instanceId, requestId, response, user, TenantScope.CurrentTenant, cancellationToken);
 }
 
-/// <summary>
-/// Applies operator control actions. Every action is audited, emits an event on the instance's own
-/// stream, and is safe to retry.
-/// </summary>
+internal static class ObsoleteMessages
+{
+    public const string TenantlessControl =
+        "Pass the caller's tenant. This overload checks a tenant only inside a TenantScope, and is removed in the next major version.";
+}
+
 public sealed class InstanceControlService : IInstanceControl
 {
     private readonly IInstanceStore _instances;
@@ -109,6 +137,37 @@ public sealed class InstanceControlService : IInstanceControl
     /// already been written and is the authority, so a signal that fails to send costs the time until
     /// the owning replica notices for itself — never correctness.
     /// </summary>
+    // ---- the overloads without a tenant, kept for one major version ------------------------------
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    public Task<ControlResult> CancelAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => CancelAsync(instanceId, reason, user, TenantScope.CurrentTenant, cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    public Task<ControlResult> RestartAsync(string instanceId, JsonElement? context, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => RestartAsync(instanceId, context, reason, user, TenantScope.CurrentTenant, cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    public Task<ControlResult> ResumeAsync(string instanceId, string? fromCheckpointId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => ResumeAsync(instanceId, fromCheckpointId, reason, user, TenantScope.CurrentTenant, cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    public Task<ControlResult> RetryNowAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => RetryNowAsync(instanceId, reason, user, TenantScope.CurrentTenant, cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    public Task<ControlResult> SuspendAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => SuspendAsync(instanceId, reason, user, TenantScope.CurrentTenant, cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    public Task<ControlResult> ResumeSuspendedAsync(string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => ResumeSuspendedAsync(instanceId, reason, user, TenantScope.CurrentTenant, cancellationToken);
+
+    [Obsolete(ObsoleteMessages.TenantlessControl)]
+    public Task<ControlResult> RespondAsync(
+        string instanceId, string requestId, JsonElement response, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        => RespondAsync(instanceId, requestId, response, user, TenantScope.CurrentTenant, cancellationToken);
+
     private async Task SignalAsync(string instanceId, string action, string? reason, CancellationToken cancellationToken)
     {
         if (_control is null)
@@ -130,13 +189,16 @@ public sealed class InstanceControlService : IInstanceControl
     }
 
     public async Task<ControlResult> CancelAsync(
-        string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        string instanceId, string? reason, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken)
     {
-        WorkflowInstance? instance = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        using IDisposable callerScope = TenantScope.BeginIfTenant(tenantId);
+        WorkflowInstance? instance = await GetForCallerAsync(instanceId, tenantId, cancellationToken).ConfigureAwait(false);
         if (instance is null)
         {
             return new ControlResult(ControlResultKind.NotFound);
         }
+
+        using IDisposable instanceScope = TenantScope.BeginIfTenant(instance.TenantId);
 
         if (instance.Status.IsTerminal())
         {
@@ -183,13 +245,16 @@ public sealed class InstanceControlService : IInstanceControl
     }
 
     public async Task<ControlResult> RestartAsync(
-        string instanceId, JsonElement? context, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        string instanceId, JsonElement? context, string? reason, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken)
     {
-        WorkflowInstance? source = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        using IDisposable callerScope = TenantScope.BeginIfTenant(tenantId);
+        WorkflowInstance? source = await GetForCallerAsync(instanceId, tenantId, cancellationToken).ConfigureAwait(false);
         if (source is null)
         {
             return new ControlResult(ControlResultKind.NotFound);
         }
+
+        using IDisposable instanceScope = TenantScope.BeginIfTenant(source.TenantId);
 
         WorkflowDescriptor? descriptor = await _registry
             .ResolveAsync(source.WorkflowName, null, source.TenantId, cancellationToken).ConfigureAwait(false);
@@ -209,7 +274,9 @@ public sealed class InstanceControlService : IInstanceControl
             ContextJson = context?.GetRawText() ?? source.ContextJson,
             CorrelationId = source.CorrelationId,
             RerunOfInstanceId = source.InstanceId,
-            MaxAttempts = source.MaxAttempts
+            MaxAttempts = source.MaxAttempts,
+            InitiatorId = ActorOrNull(user) ?? source.InitiatorId,
+            MaxLifetime = source.MaxLifetime
         }, cancellationToken).ConfigureAwait(false);
 
         await EmitAsync(source, WorkflowEventTypes.InstanceRerunRequested, new
@@ -225,13 +292,16 @@ public sealed class InstanceControlService : IInstanceControl
     }
 
     public async Task<ControlResult> ResumeAsync(
-        string instanceId, string? fromCheckpointId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        string instanceId, string? fromCheckpointId, string? reason, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken)
     {
-        WorkflowInstance? instance = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        using IDisposable callerScope = TenantScope.BeginIfTenant(tenantId);
+        WorkflowInstance? instance = await GetForCallerAsync(instanceId, tenantId, cancellationToken).ConfigureAwait(false);
         if (instance is null)
         {
             return new ControlResult(ControlResultKind.NotFound);
         }
+
+        using IDisposable instanceScope = TenantScope.BeginIfTenant(instance.TenantId);
 
         string? checkpointId = fromCheckpointId ?? instance.LatestCheckpointId;
         if (checkpointId is null)
@@ -283,13 +353,16 @@ public sealed class InstanceControlService : IInstanceControl
     }
 
     public async Task<ControlResult> RetryNowAsync(
-        string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        string instanceId, string? reason, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken)
     {
-        WorkflowInstance? instance = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        using IDisposable callerScope = TenantScope.BeginIfTenant(tenantId);
+        WorkflowInstance? instance = await GetForCallerAsync(instanceId, tenantId, cancellationToken).ConfigureAwait(false);
         if (instance is null)
         {
             return new ControlResult(ControlResultKind.NotFound);
         }
+
+        using IDisposable instanceScope = TenantScope.BeginIfTenant(instance.TenantId);
 
         if (instance.Status != InstanceStatus.RetryScheduled)
         {
@@ -314,13 +387,16 @@ public sealed class InstanceControlService : IInstanceControl
     }
 
     public async Task<ControlResult> SuspendAsync(
-        string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        string instanceId, string? reason, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken)
     {
-        WorkflowInstance? instance = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        using IDisposable callerScope = TenantScope.BeginIfTenant(tenantId);
+        WorkflowInstance? instance = await GetForCallerAsync(instanceId, tenantId, cancellationToken).ConfigureAwait(false);
         if (instance is null)
         {
             return new ControlResult(ControlResultKind.NotFound);
         }
+
+        using IDisposable instanceScope = TenantScope.BeginIfTenant(instance.TenantId);
 
         if (instance.Status.IsTerminal())
         {
@@ -347,13 +423,16 @@ public sealed class InstanceControlService : IInstanceControl
     }
 
     public async Task<ControlResult> ResumeSuspendedAsync(
-        string instanceId, string? reason, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        string instanceId, string? reason, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken)
     {
-        WorkflowInstance? instance = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        using IDisposable callerScope = TenantScope.BeginIfTenant(tenantId);
+        WorkflowInstance? instance = await GetForCallerAsync(instanceId, tenantId, cancellationToken).ConfigureAwait(false);
         if (instance is null)
         {
             return new ControlResult(ControlResultKind.NotFound);
         }
+
+        using IDisposable instanceScope = TenantScope.BeginIfTenant(instance.TenantId);
 
         if (instance.Status != InstanceStatus.Suspended)
         {
@@ -377,15 +456,18 @@ public sealed class InstanceControlService : IInstanceControl
     }
 
     public async Task<ControlResult> RespondAsync(
-        string instanceId, string requestId, JsonElement response, ClaimsPrincipal? user, CancellationToken cancellationToken)
+        string instanceId, string requestId, JsonElement response, ClaimsPrincipal? user, string? tenantId, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
 
-        WorkflowInstance? instance = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        using IDisposable callerScope = TenantScope.BeginIfTenant(tenantId);
+        WorkflowInstance? instance = await GetForCallerAsync(instanceId, tenantId, cancellationToken).ConfigureAwait(false);
         if (instance is null)
         {
             return new ControlResult(ControlResultKind.NotFound);
         }
+
+        using IDisposable instanceScope = TenantScope.BeginIfTenant(instance.TenantId);
 
         if (instance.Status.IsTerminal())
         {
@@ -428,9 +510,19 @@ public sealed class InstanceControlService : IInstanceControl
 
         // Wake it. If the run that asked has not parked yet, this finds it Running and does nothing;
         // that run looks for answers once it has parked, and wakes itself.
-        await _instances.TryTransitionAsync(
+        bool woken = await _instances.TryTransitionAsync(
             instanceId, InstanceStatus.AwaitingInput, InstanceStatus.Dispatchable, m => m.ClearLease = true, cancellationToken)
             .ConfigureAwait(false);
+
+        // An instance that parked on an approval while this request was pending waits for it too: once
+        // nothing holds it, the answer wakes it as well.
+        if (!woken && (await _approvals.ListForInstanceAsync(instanceId, cancellationToken).ConfigureAwait(false))
+                .All(a => a.State != ApprovalState.Pending))
+        {
+            await _instances.TryTransitionAsync(
+                instanceId, InstanceStatus.AwaitingApproval, InstanceStatus.Dispatchable, m => m.ClearLease = true, cancellationToken)
+                .ConfigureAwait(false);
+        }
 
         WorkflowInstance? updated = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
         return ControlResult.Accepted(updated!);
@@ -448,15 +540,31 @@ public sealed class InstanceControlService : IInstanceControl
                 eventType, payload, tenantId: instance.TenantId, at: _clock.GetUtcNow()),
             cancellationToken).ConfigureAwait(false);
 
+    /// <summary>
+    /// The instance, when the caller may act on it: of the caller's tenant, or any in the system scope.
+    /// Another tenant's instance reads as absent.
+    /// </summary>
+    private async ValueTask<WorkflowInstance?> GetForCallerAsync(string instanceId, string? tenantId, CancellationToken cancellationToken)
+    {
+        WorkflowInstance? instance = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
+        return instance is not null && tenantId is not null && !string.Equals(instance.TenantId, tenantId, StringComparison.Ordinal)
+            ? null
+            : instance;
+    }
+
     private ValueTask AuditAsync(string action, string instanceId, ClaimsPrincipal? user, string? reason, CancellationToken cancellationToken)
         => _audit.WriteAsync(new AuditEntry
         {
             Action = action,
             InstanceId = instanceId,
+            TenantId = TenantScope.CurrentTenant,
             ActorId = ActorOf(user),
             Reason = reason,
             OccurredAt = _clock.GetUtcNow()
         }, cancellationToken);
+
+    private static string? ActorOrNull(ClaimsPrincipal? user)
+        => user?.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? user?.FindFirst("sub")?.Value;
 
     private static string ActorOf(ClaimsPrincipal? user)
         => user?.FindFirst(ClaimTypes.NameIdentifier)?.Value

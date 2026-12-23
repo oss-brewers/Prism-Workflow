@@ -9,8 +9,29 @@ using Microsoft.EntityFrameworkCore;
 
 namespace Prism.Workflows.Stores.SqlServer;
 
-// Serialization envelope for the approval row; an implementation detail of the SQL store.
-internal sealed record ApprovalDocument(ApprovalRequest Request, IReadOnlyList<ApprovalDecision> Decisions);
+// Serialization envelope for the approval row; an implementation detail of the SQL store. ClaimedUntil
+// marks an expired approval a sweeper has claimed (N6); absent from rows written before it, which read as unclaimed.
+internal sealed record ApprovalDocument(ApprovalRequest Request, IReadOnlyList<ApprovalDecision> Decisions, DateTimeOffset? ClaimedUntil = null);
+
+/// <summary>Deletes of JSON rows by key prefix and by the tenant in their payload, shared by the stores' erasure members.</summary>
+internal static class JsonRowErasure
+{
+    /// <summary>Rows of a kind whose key begins with the prefix, and whose payload names the tenant or none.</summary>
+    public static Task<int> DeleteByPrefixAsync(PrismDbContext db, string kind, string prefix, string tenantId, string tenantPath, CancellationToken cancellationToken)
+        => db.Database.ExecuteSqlAsync($"""
+            DELETE FROM [PrismJsonRows]
+            WHERE [Kind] = {kind} AND LEFT([Key], LEN({prefix})) = {prefix}
+              AND (CASE WHEN ISJSON([Payload]) = 1 THEN JSON_VALUE([Payload], {tenantPath}) END = {tenantId}
+                   OR CASE WHEN ISJSON([Payload]) = 1 THEN JSON_VALUE([Payload], {tenantPath}) END IS NULL)
+            """, cancellationToken);
+
+    /// <summary>Rows of a kind whose payload names the tenant.</summary>
+    public static Task<int> DeleteByTenantAsync(PrismDbContext db, string kind, string tenantId, string tenantPath, CancellationToken cancellationToken)
+        => db.Database.ExecuteSqlAsync($"""
+            DELETE FROM [PrismJsonRows]
+            WHERE [Kind] = {kind} AND CASE WHEN ISJSON([Payload]) = 1 THEN JSON_VALUE([Payload], {tenantPath}) END = {tenantId}
+            """, cancellationToken);
+}
 
 public sealed class SqlServerLogStore(IDbContextFactory<PrismDbContext> factory) : ILogStore
 {
@@ -21,8 +42,21 @@ public sealed class SqlServerLogStore(IDbContextFactory<PrismDbContext> factory)
         // The sequence is where the instance had got to, not an identity: the runner logs with the
         // one it has reached and the LLM executor with zero, so a key of (instance, sequence)
         // refused the second entry of nearly every run. The suffix makes each entry its own row.
+        entry = entry.TenantId is null && TenantScope.CurrentTenant is { } scoped ? entry with { TenantId = scoped } : entry;
         db.JsonRows.Add(Row("log", $"{entry.InstanceId}:{entry.Sequence}:{Guid.NewGuid():N}", entry));
         await db.SaveChangesAsync(cancellationToken);
+    }
+
+    public async ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        return await JsonRowErasure.DeleteByPrefixAsync(db, "log", instanceId + ":", tenantId, "$.TenantId", cancellationToken);
+    }
+
+    public async ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        return await JsonRowErasure.DeleteByTenantAsync(db, "log", tenantId, "$.TenantId", cancellationToken);
     }
 
     public async ValueTask<IReadOnlyList<InstanceLogEntry>> QueryAsync(string instanceId, string? level, string? executorId, int limit, CancellationToken cancellationToken)
@@ -55,6 +89,7 @@ public sealed class SqlServerAuditStore(IDbContextFactory<PrismDbContext> factor
     public async ValueTask WriteAsync(AuditEntry entry, CancellationToken cancellationToken)
     {
         await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        entry = entry.TenantId is null && TenantScope.CurrentTenant is { } scoped ? entry with { TenantId = scoped } : entry;
         db.JsonRows.Add(new JsonRow
         {
             Kind = "audit", Key = Guid.NewGuid().ToString("N"), Payload = JsonSerializer.Serialize(entry), UpdatedAt = entry.OccurredAt
@@ -79,6 +114,22 @@ public sealed class SqlServerAuditStore(IDbContextFactory<PrismDbContext> factor
             .ToListAsync(cancellationToken);
         return payloads.Select(payload => JsonSerializer.Deserialize<AuditEntry>(payload)!).ToArray();
     }
+
+    public async ValueTask<int> PurgeAsync(DateTimeOffset olderThan, int max, CancellationToken cancellationToken)
+    {
+        if (max <= 0) return 0;
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        return await db.Database.ExecuteSqlAsync($"""
+            DELETE FROM [PrismJsonRows] WHERE [Kind] = N'audit' AND [Key] IN (
+                SELECT TOP ({max}) [Key] FROM [PrismJsonRows] WHERE [Kind] = N'audit' AND [UpdatedAt] < {olderThan} ORDER BY [UpdatedAt])
+            """, cancellationToken);
+    }
+
+    public async ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        return await JsonRowErasure.DeleteByTenantAsync(db, "audit", tenantId, "$.TenantId", cancellationToken);
+    }
 }
 
 public sealed class SqlServerBlobStore(IDbContextFactory<PrismDbContext> factory) : IBlobStore
@@ -86,15 +137,16 @@ public sealed class SqlServerBlobStore(IDbContextFactory<PrismDbContext> factory
     public async ValueTask<string> UploadAsync(string key, byte[] content, CancellationToken cancellationToken)
     {
         string uri = $"sqlblob://{key}";
+        string payload = JsonSerializer.Serialize(new BlobDocument(TenantScope.CurrentTenant, Convert.ToBase64String(content)));
         await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
         JsonRow? current = await db.JsonRows.SingleOrDefaultAsync(row => row.Kind == "blob" && row.Key == uri, cancellationToken);
         if (current is null)
         {
-            db.JsonRows.Add(new JsonRow { Kind = "blob", Key = uri, Payload = Convert.ToBase64String(content), UpdatedAt = DateTimeOffset.UtcNow });
+            db.JsonRows.Add(new JsonRow { Kind = "blob", Key = uri, Payload = payload, UpdatedAt = DateTimeOffset.UtcNow });
         }
         else
         {
-            current.Payload = Convert.ToBase64String(content);
+            current.Payload = payload;
             current.UpdatedAt = DateTimeOffset.UtcNow;
         }
         await db.SaveChangesAsync(cancellationToken);
@@ -106,7 +158,9 @@ public sealed class SqlServerBlobStore(IDbContextFactory<PrismDbContext> factory
         await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
         JsonRow row = await db.JsonRows.AsNoTracking().SingleOrDefaultAsync(item => item.Kind == "blob" && item.Key == uri, cancellationToken)
             ?? throw new KeyNotFoundException($"Blob '{uri}' not found.");
-        return Convert.FromBase64String(row.Payload);
+
+        // A row written before blobs recorded their tenant holds the content alone.
+        return Convert.FromBase64String(row.Payload.StartsWith('{') ? JsonSerializer.Deserialize<BlobDocument>(row.Payload)!.C : row.Payload);
     }
 
     public async ValueTask DeleteAsync(string uri, CancellationToken cancellationToken)
@@ -115,6 +169,21 @@ public sealed class SqlServerBlobStore(IDbContextFactory<PrismDbContext> factory
         JsonRow? row = await db.JsonRows.SingleOrDefaultAsync(item => item.Kind == "blob" && item.Key == uri, cancellationToken);
         if (row is not null) { db.JsonRows.Remove(row); await db.SaveChangesAsync(cancellationToken); }
     }
+
+    public async ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        return await JsonRowErasure.DeleteByPrefixAsync(db, "blob", $"sqlblob://{instanceId}/", tenantId, "$.T", cancellationToken);
+    }
+
+    public async ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        return await JsonRowErasure.DeleteByTenantAsync(db, "blob", tenantId, "$.T", cancellationToken);
+    }
+
+    // T is the tenant the blob was uploaded in, C its content in base 64.
+    private sealed record BlobDocument(string? T, string C);
 }
 
 public sealed class SqlServerGatePolicyStore(IDbContextFactory<PrismDbContext> factory) : IGatePolicyStore
@@ -176,8 +245,51 @@ public sealed class SqlServerGatePolicyStore(IDbContextFactory<PrismDbContext> f
         return true;
     }
 
-    public ValueTask SetInstanceOverrideAsync(string instanceId, string executorId, ApprovalGate gate, CancellationToken cancellationToken)
-        => SetCoreAsync($"gate-instance:{instanceId}:{executorId}", gate, cancellationToken);
+    public async ValueTask SetInstanceOverrideAsync(string instanceId, string executorId, ApprovalGate gate, CancellationToken cancellationToken)
+    {
+        await SetCoreAsync($"gate-instance:{instanceId}:{executorId}", gate, cancellationToken);
+
+        // Overrides are keyed by instance alone; this row says whose instance it is, for erasing a tenant.
+        string? tenant = TenantScope.CurrentTenant;
+        if (tenant is null)
+        {
+            await using PrismDbContext lookup = await factory.CreateDbContextAsync(cancellationToken);
+            tenant = await lookup.Instances.AsNoTracking().Where(x => x.InstanceId == instanceId).Select(x => x.TenantId).SingleOrDefaultAsync(cancellationToken);
+        }
+
+        if (tenant is not null)
+        {
+            await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+            JsonRow? row = await db.JsonRows.SingleOrDefaultAsync(item => item.Kind == "gate-instance-tenant" && item.Key == instanceId, cancellationToken);
+            if (row is null) db.JsonRows.Add(new JsonRow { Kind = "gate-instance-tenant", Key = instanceId, Payload = tenant, UpdatedAt = DateTimeOffset.UtcNow });
+            await db.SaveChangesAsync(cancellationToken);
+        }
+    }
+
+    public async ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        string prefix = $"gate-instance:{instanceId}:";
+        int removed = await db.JsonRows.Where(item => item.Kind == "gate" && item.Key.StartsWith(prefix)).ExecuteDeleteAsync(cancellationToken);
+        await db.JsonRows.Where(item => item.Kind == "gate-instance-tenant" && item.Key == instanceId).ExecuteDeleteAsync(cancellationToken);
+        return removed;
+    }
+
+    public async ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(tenantId);
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        string prefix = $"gate:{tenantId}:";
+        int removed = await db.JsonRows.Where(item => item.Kind == "gate" && item.Key.StartsWith(prefix)).ExecuteDeleteAsync(cancellationToken);
+        List<string> instances = await db.JsonRows.AsNoTracking()
+            .Where(item => item.Kind == "gate-instance-tenant" && item.Payload == tenantId).Select(item => item.Key).ToListAsync(cancellationToken);
+        foreach (string instanceId in instances)
+        {
+            removed += await DeleteForInstanceAsync(tenantId, instanceId, cancellationToken);
+        }
+
+        return removed;
+    }
 
     private static string PolicyKey(string? tenantId, string workflowName, string workflowVersion, string executorId)
         => $"gate:{(string.IsNullOrEmpty(tenantId) ? HostScope : tenantId)}:{workflowName}:{workflowVersion}:{executorId}";
@@ -194,12 +306,70 @@ public sealed class SqlServerGatePolicyStore(IDbContextFactory<PrismDbContext> f
 
 public sealed class SqlServerApprovalStore(IDbContextFactory<PrismDbContext> factory) : IApprovalStore
 {
+    /// <summary>How long a sweeper's claim on an expired approval holds before another may take it.</summary>
+    public static TimeSpan ClaimWindow { get; } = TimeSpan.FromMinutes(5);
+
+    private const string KeyKind = "approval-key";
+
     public async ValueTask<ApprovalRequest> CreateAsync(ApprovalRequest request, CancellationToken cancellationToken)
     {
         await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
         db.JsonRows.Add(Document(request, []));
-        await db.SaveChangesAsync(cancellationToken);
-        return request;
+
+        // The key's own row, written with the approval: of two raises with one key, the second fails on
+        // its primary key and returns the first approval, which N17 asks of a replayed superstep.
+        if (request.IdempotencyKey is { } key)
+        {
+            db.JsonRows.Add(new JsonRow { Kind = KeyKind, Key = $"{request.InstanceId}:{key}", Payload = request.ApprovalId, UpdatedAt = request.CreatedAt });
+        }
+
+        try
+        {
+            await db.SaveChangesAsync(cancellationToken);
+            return request;
+        }
+        catch (DbUpdateException) when (request.IdempotencyKey is not null)
+        {
+            return await FindByIdempotencyKeyAsync(request.InstanceId, request.IdempotencyKey, cancellationToken)
+                ?? throw new InvalidOperationException($"Approval '{request.ApprovalId}' already exists.");
+        }
+    }
+
+    public async ValueTask<ApprovalRequest?> FindByIdempotencyKeyAsync(string instanceId, string idempotencyKey, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        string marker = $"{instanceId}:{idempotencyKey}";
+        string? approvalId = await db.JsonRows.AsNoTracking().Where(item => item.Kind == KeyKind && item.Key == marker)
+            .Select(item => item.Payload).SingleOrDefaultAsync(cancellationToken);
+        return approvalId is null ? null : (await ReadAsync(approvalId, cancellationToken))?.Request;
+    }
+
+    public ValueTask<bool> TryEscalateAsync(string approvalId, IReadOnlyList<string> assignees, DateTimeOffset expiresAt, CancellationToken cancellationToken)
+        => TryChangeAsync(approvalId, document => document.Request is { State: ApprovalState.Pending, EscalatedOnce: false }
+            ? document with
+            {
+                Request = document.Request with { Assignees = [.. assignees], ExpiresAt = expiresAt, EscalatedOnce = true },
+                ClaimedUntil = null
+            }
+            : null, cancellationToken);
+
+    public async ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+        => await DeleteAsync(doc => doc.Request.InstanceId == instanceId && doc.Request.TenantId == tenantId, cancellationToken);
+
+    public async ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+        => await DeleteAsync(doc => doc.Request.TenantId == tenantId, cancellationToken);
+
+    private async Task<int> DeleteAsync(Func<ApprovalDocument, bool> match, CancellationToken cancellationToken)
+    {
+        List<ApprovalDocument> doomed = [.. (await Documents(cancellationToken)).Where(match)];
+        if (doomed.Count == 0) return 0;
+
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        string[] ids = [.. doomed.Select(doc => doc.Request.ApprovalId)];
+        string[] keys = [.. doomed.Where(doc => doc.Request.IdempotencyKey is not null).Select(doc => $"{doc.Request.InstanceId}:{doc.Request.IdempotencyKey}")];
+        await db.JsonRows.Where(item => item.Kind == KeyKind && keys.Contains(item.Key)).ExecuteDeleteAsync(cancellationToken);
+        int removed = await db.JsonRows.Where(item => item.Kind == "approval" && ids.Contains(item.Key)).ExecuteDeleteAsync(cancellationToken);
+        return removed + doomed.Sum(doc => doc.Decisions.Count);
     }
 
     public async ValueTask<ApprovalRequest?> GetAsync(string approvalId, CancellationToken cancellationToken)
@@ -215,13 +385,32 @@ public sealed class SqlServerApprovalStore(IDbContextFactory<PrismDbContext> fac
     {
         IEnumerable<ApprovalRequest> requests = (await Documents(cancellationToken)).Select(doc => doc.Request).Where(request => request.State == ApprovalState.Pending);
         if (!string.IsNullOrWhiteSpace(tenantId)) requests = requests.Where(request => request.TenantId == tenantId);
-        if (assignees is { Count: > 0 }) requests = requests.Where(request => request.Assignees.Count == 0 || request.Assignees.Any(assignees.Contains));
+        if (assignees is { Count: > 0 }) requests = requests.Where(request => request.Assignees.Count == 0 || request.Assignees.Any(a => assignees.Contains(a, StringComparer.OrdinalIgnoreCase)));
         return requests.OrderBy(request => request.ExpiresAt).Take(Math.Clamp(limit, 1, 500)).ToArray();
     }
 
+    /// <summary>
+    /// Claims expired approvals by marking each under its row version: of two sweepers that read one
+    /// approval, one marks it and the other's write is refused, so each is processed once (N6).
+    /// </summary>
     public async ValueTask<IReadOnlyList<ApprovalRequest>> ClaimExpiredAsync(DateTimeOffset now, int max, CancellationToken cancellationToken)
-        => (await Documents(cancellationToken)).Select(doc => doc.Request).Where(request => request.State == ApprovalState.Pending && request.ExpiresAt <= now)
-            .OrderBy(request => request.ExpiresAt).Take(max).ToArray();
+    {
+        static bool Due(ApprovalDocument doc, DateTimeOffset now)
+            => doc.Request.State == ApprovalState.Pending && doc.Request.ExpiresAt <= now && (doc.ClaimedUntil is null || doc.ClaimedUntil <= now);
+
+        var claimed = new List<ApprovalRequest>();
+        foreach (ApprovalDocument candidate in (await Documents(cancellationToken)).Where(doc => Due(doc, now)).OrderBy(doc => doc.Request.ExpiresAt))
+        {
+            if (claimed.Count >= max) break;
+            ApprovalDocument? marked = null;
+            if (await TryChangeAsync(candidate.Request.ApprovalId, doc => Due(doc, now) ? marked = doc with { ClaimedUntil = now + ClaimWindow } : null, cancellationToken))
+            {
+                claimed.Add(marked!.Request);
+            }
+        }
+
+        return claimed;
+    }
 
     public ValueTask<bool> TryRecordDecisionAsync(string approvalId, ApprovalDecision decision, ApprovalState? newState, CancellationToken cancellationToken)
         => TryChangeAsync(approvalId, document =>
@@ -398,6 +587,18 @@ public sealed class SqlServerExternalRequestStore(IDbContextFactory<PrismDbConte
         }
     }
 
+    public async ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        return await JsonRowErasure.DeleteByPrefixAsync(db, Kind, instanceId + ":", tenantId, "$.TenantId", cancellationToken);
+    }
+
+    public async ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        return await JsonRowErasure.DeleteByTenantAsync(db, Kind, tenantId, "$.TenantId", cancellationToken);
+    }
+
     // The log store's separator: instance ids are generated and never contain it.
     private static string Key(string instanceId, string requestId) => instanceId + ":" + requestId;
 
@@ -443,10 +644,40 @@ public sealed class SqlServerExternalRequestStore(IDbContextFactory<PrismDbConte
 /// written before it existed still read.
 /// </para>
 /// </remarks>
-public sealed class SqlServerCheckpointStore(IDbContextFactory<PrismDbContext> factory) : ICheckpointStore<JsonElement>
+public sealed class SqlServerCheckpointStore(IDbContextFactory<PrismDbContext> factory) : ICheckpointStore<JsonElement>, ICheckpointMaintenance
 {
     internal const string Kind = "checkpoint";
     private const string ParentKind = "checkpoint-parent";
+
+    // Which tenant's scope a checkpoint was written in, for erasing a tenant: the payload is the
+    // engine's own JSON and has no room for it.
+    private const string TenantKind = "checkpoint-tenant";
+
+    public async ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        string prefix = instanceId + ":";
+        Dictionary<string, string> tenants = await db.JsonRows.AsNoTracking()
+            .Where(row => row.Kind == TenantKind && row.Key.StartsWith(prefix)).ToDictionaryAsync(row => row.Key, row => row.Payload, cancellationToken);
+        if (tenants.Values.Any(t => t != tenantId) && !tenants.Values.Contains(tenantId)) return 0;
+        string[] keys = await db.JsonRows.AsNoTracking().Where(row => row.Kind == Kind && row.Key.StartsWith(prefix)).Select(row => row.Key).ToArrayAsync(cancellationToken);
+        keys = [.. keys.Where(key => !tenants.TryGetValue(key, out string? tenant) || tenant == tenantId)];
+        return await DeleteKeysAsync(db, keys, cancellationToken);
+    }
+
+    public async ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        await using PrismDbContext db = await factory.CreateDbContextAsync(cancellationToken);
+        string[] keys = await db.JsonRows.AsNoTracking().Where(row => row.Kind == TenantKind && row.Payload == tenantId).Select(row => row.Key).ToArrayAsync(cancellationToken);
+        return await DeleteKeysAsync(db, keys, cancellationToken);
+    }
+
+    private static async Task<int> DeleteKeysAsync(PrismDbContext db, string[] keys, CancellationToken cancellationToken)
+    {
+        if (keys.Length == 0) return 0;
+        await db.JsonRows.Where(row => (row.Kind == ParentKind || row.Kind == TenantKind) && keys.Contains(row.Key)).ExecuteDeleteAsync(cancellationToken);
+        return await db.JsonRows.Where(row => row.Kind == Kind && keys.Contains(row.Key)).ExecuteDeleteAsync(cancellationToken);
+    }
 
     public async ValueTask<CheckpointInfo> CreateCheckpointAsync(string sessionId, JsonElement value, CheckpointInfo? parent = null)
     {
@@ -459,6 +690,11 @@ public sealed class SqlServerCheckpointStore(IDbContextFactory<PrismDbContext> f
         if (parent is not null)
         {
             db.JsonRows.Add(new JsonRow { Kind = ParentKind, Key = key, Payload = parent.CheckpointId, UpdatedAt = now });
+        }
+
+        if (TenantScope.CurrentTenant is { } tenant)
+        {
+            db.JsonRows.Add(new JsonRow { Kind = TenantKind, Key = key, Payload = tenant, UpdatedAt = now });
         }
 
         await db.SaveChangesAsync();

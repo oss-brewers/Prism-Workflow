@@ -94,14 +94,17 @@ public sealed class GateConfigurationService : IGateConfigurationService
     private readonly IGatePolicyStore _policies;
     private readonly IAuditStore? _audit;
     private readonly TimeProvider _clock;
+    private readonly TimeSpan _defaultExpiry;
 
     public GateConfigurationService(
         IWorkflowRegistry registry,
         IWorkflowInspector inspector,
         IGatePolicyStore policies,
         IAuditStore? audit = null,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null,
+        ApprovalOptions? approvals = null)
     {
+        _defaultExpiry = TimeSpan.FromHours(Math.Max(1, (approvals ?? new ApprovalOptions()).DefaultExpiryHours));
         _registry = registry ?? throw new ArgumentNullException(nameof(registry));
         _inspector = inspector ?? throw new ArgumentNullException(nameof(inspector));
         _policies = policies ?? throw new ArgumentNullException(nameof(policies));
@@ -161,10 +164,12 @@ public sealed class GateConfigurationService : IGateConfigurationService
             if (!node.Configurable)
             {
                 return new GateConfigResult(GateConfigResultKind.NotConfigurable,
-                    Detail: $"Executor '{executorId}' is bound as a raw node and cannot be approval-gated.");
+                    Detail: node.DeclaredGate.Ungated
+                        ? $"Executor '{executorId}' is declared by the workflow definition as taking no gate, so no policy can be set for it."
+                        : $"Executor '{executorId}' is bound as a raw node and cannot be approval-gated.");
             }
 
-            if (!TryBuildGate(node.DeclaredGate, policy, out ApprovalGate gate, out string[] policyErrors))
+            if (!TryBuildGate(node.DeclaredGate, policy, _defaultExpiry, out ApprovalGate gate, out string[] policyErrors))
             {
                 errors[executorId] = policyErrors;
                 continue;
@@ -294,7 +299,7 @@ public sealed class GateConfigurationService : IGateConfigurationService
     /// predicate is code, and no JSON body can supply one.
     /// </summary>
     private static bool TryBuildGate(
-        ApprovalGate declared, ExecutionPolicyDto? policy, out ApprovalGate gate, out string[] errors)
+        ApprovalGate declared, ExecutionPolicyDto? policy, TimeSpan defaultExpiry, out ApprovalGate gate, out string[] errors)
     {
         gate = declared;
 
@@ -344,7 +349,11 @@ public sealed class GateConfigurationService : IGateConfigurationService
             Reason = policy.Reason ?? declared.Reason,
             Assignees = policy.Assignees ?? declared.Assignees,
             RequiredApprovers = policy.RequiredApprovers ?? declared.RequiredApprovers,
-            Expiry = policy.ExpirySeconds is { } expiry ? TimeSpan.FromSeconds(expiry) : declared.Expiry,
+            // A tenant gating a node the author left autonomous takes the host's default window
+            // (Approvals:DefaultExpiryHours) unless it names one; a declared gate keeps its own.
+            Expiry = policy.ExpirySeconds is { } expiry
+                ? TimeSpan.FromSeconds(expiry)
+                : declared.Mode == ExecutionMode.Autonomous ? defaultExpiry : declared.Expiry,
             OnExpiry = onExpiry,
             EscalationAssignees = policy.EscalationAssignees ?? declared.EscalationAssignees,
             AllowModification = policy.AllowModification ?? declared.AllowModification,

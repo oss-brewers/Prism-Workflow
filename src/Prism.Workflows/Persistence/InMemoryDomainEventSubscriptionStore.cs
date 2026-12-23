@@ -36,6 +36,11 @@ public sealed class InMemoryDomainEventSubscriptionStore : IDomainEventSubscript
                 "A Trigger subscription must name the workflow it starts.", nameof(subscription));
         }
 
+        if (subscription.TenantId is not null)
+        {
+            ScopeRules.RefuseForeign(subscription.TenantId, "subscription");
+        }
+
         lock (_sync)
         {
             // Re-registering the same wait is a resumed instance replaying its executor, not a new
@@ -58,7 +63,7 @@ public sealed class InMemoryDomainEventSubscriptionStore : IDomainEventSubscript
         lock (_sync)
         {
             DomainEventSubscription[] matches = _subscriptions.Values
-                .Where(s => DomainSubscriptionMatch.Matches(s, message))
+                .Where(s => DomainSubscriptionMatch.Matches(s, message) && ScopeRules.PermitsShared(s.TenantId))
                 .OrderBy(s => s.CreatedAt)
                 .ToArray();
 
@@ -73,7 +78,8 @@ public sealed class InMemoryDomainEventSubscriptionStore : IDomainEventSubscript
 
         lock (_sync)
         {
-            if (!_subscriptions.TryGetValue(subscriptionId, out DomainEventSubscription? subscription))
+            if (!_subscriptions.TryGetValue(subscriptionId, out DomainEventSubscription? subscription)
+                || !ScopeRules.PermitsShared(subscription.TenantId))
             {
                 return ValueTask.FromResult(false);
             }
@@ -108,6 +114,7 @@ public sealed class InMemoryDomainEventSubscriptionStore : IDomainEventSubscript
         {
             DomainEventSubscription[] due = _subscriptions.Values
                 .Where(s => s.Kind == DomainSubscriptionKind.Wait
+                            && ScopeRules.PermitsShared(s.TenantId)
                             && !s.IsSatisfied
                             && s.ExpiresAt is { } expiry
                             && expiry <= now)
@@ -135,7 +142,7 @@ public sealed class InMemoryDomainEventSubscriptionStore : IDomainEventSubscript
 
         lock (_sync)
         {
-            IEnumerable<DomainEventSubscription> filtered = _subscriptions.Values;
+            IEnumerable<DomainEventSubscription> filtered = _subscriptions.Values.Where(s => ScopeRules.PermitsShared(s.TenantId));
 
             if (query.InstanceId is { } instanceId)
             {
@@ -176,7 +183,7 @@ public sealed class InMemoryDomainEventSubscriptionStore : IDomainEventSubscript
         lock (_sync)
         {
             foreach (DomainEventSubscription subscription in _subscriptions.Values
-                .Where(s => string.Equals(s.InstanceId, instanceId, StringComparison.Ordinal))
+                .Where(s => string.Equals(s.InstanceId, instanceId, StringComparison.Ordinal) && ScopeRules.PermitsShared(s.TenantId))
                 .ToArray())
             {
                 _subscriptions.TryRemove(subscription.SubscriptionId, out _);
@@ -186,9 +193,26 @@ public sealed class InMemoryDomainEventSubscriptionStore : IDomainEventSubscript
         return ValueTask.CompletedTask;
     }
 
+    public ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+        => ValueTask.FromResult(Delete(s => string.Equals(s.InstanceId, instanceId, StringComparison.Ordinal)
+                                            && (s.TenantId is null || string.Equals(s.TenantId, tenantId, StringComparison.Ordinal))));
+
+    public ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+        => ValueTask.FromResult(Delete(s => string.Equals(s.TenantId, tenantId, StringComparison.Ordinal)));
+
+    private int Delete(Func<DomainEventSubscription, bool> match)
+    {
+        lock (_sync)
+        {
+            return _subscriptions.Values.Where(match).Where(s => ScopeRules.PermitsShared(s.TenantId)).ToArray()
+                .Count(s => _subscriptions.TryRemove(s.SubscriptionId, out _));
+        }
+    }
+
     private DomainEventSubscription? FindWaitCore(string instanceId, string executorId)
         => _subscriptions.Values.FirstOrDefault(s =>
             s.Kind == DomainSubscriptionKind.Wait
+            && ScopeRules.PermitsShared(s.TenantId)
             && string.Equals(s.InstanceId, instanceId, StringComparison.Ordinal)
             && string.Equals(s.ExecutorId, executorId, StringComparison.Ordinal));
 }

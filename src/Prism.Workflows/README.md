@@ -14,7 +14,7 @@ MVC, Entity Framework, or Redis, so referencing it does not impose a UI or a sto
 dotnet add package PrismAI.Workflow
 ```
 
-Requires .NET 10 and an ASP.NET Core host (the package uses the `Microsoft.AspNetCore.App` shared
+Requires .NET 11 and an ASP.NET Core host (the package uses the `Microsoft.AspNetCore.App` shared
 framework).
 
 ## Quick start
@@ -24,7 +24,7 @@ var builder = WebApplication.CreateBuilder(args);
 
 builder.Services
     .AddWorkflowHost(builder.Configuration)
-    .AddBuiltInMiddleware()      // OpenTelemetry, request/response logging, LLM drift
+    .AddBuiltInMiddleware()      // OpenTelemetry, request/response logging (LLM drift: frozen, off by default)
     .AddBackgroundServices()     // dispatcher + approval expiry sweeper
     .AddWorkflow<OrderWorkflow>();
 
@@ -134,8 +134,8 @@ request port parks the instance; `IInstanceControl.RespondAsync` answers it on a
 | Approvals | Any executor can be gated by configuration; decisions resume the run on any replica |
 | Middleware | Run-level and executor-level pipelines with `next()` semantics |
 | Events | Gapless per-instance sequence, durable history, and SSE with `Last-Event-ID` resume |
-| Executors | `ApiCallExecutor`, `LlmExecutor`, transform, delay, fan-in, human approval |
-| Observability | OpenTelemetry spans and metrics, redacted request/response logging, LLM drift detection |
+| Executors | `ApiCallExecutor`, `LlmExecutor` (its client from Prism Gateway's `IModelGateway`), transform, delay, fan-in, human approval |
+| Observability | OpenTelemetry spans and metrics, redacted request/response logging, model usage and cost from Prism Gateway |
 
 ## HTTP API
 

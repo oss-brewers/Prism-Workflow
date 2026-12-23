@@ -59,6 +59,32 @@ public sealed record WorkflowInstance
     public DateTimeOffset? CompletedAt { get; init; }
     public required DateTimeOffset UpdatedAt { get; init; }
     public long Version { get; init; }
+
+    /// <summary>
+    /// The principal that started the instance. Copied onto every approval the instance raises, where
+    /// segregation of duties compares it with the decider.
+    /// </summary>
+    public string? InitiatorId { get; init; }
+
+    /// <summary>
+    /// How long the instance may spend running before a retryable failure becomes final. Null takes the
+    /// host's <c>Retry:MaxLifetime</c>.
+    /// </summary>
+    public TimeSpan? MaxLifetime { get; init; }
+
+    /// <summary>
+    /// Time spent in <see cref="InstanceStatus.Running"/> before the current spell, accumulated by the
+    /// store whenever the instance leaves that status. Time parked, suspended or waiting for a retry is
+    /// not counted.
+    /// </summary>
+    public TimeSpan ActiveDuration { get; init; }
+
+    /// <summary>When the current spell in <see cref="InstanceStatus.Running"/> began; null when not running.</summary>
+    public DateTimeOffset? RunningSince { get; init; }
+
+    /// <summary>Time spent running up to <paramref name="now"/>, the current spell included.</summary>
+    public TimeSpan ActiveTime(DateTimeOffset now)
+        => ActiveDuration + (Status == InstanceStatus.Running && RunningSince is { } since && now > since ? now - since : TimeSpan.Zero);
 }
 
 public sealed record CreateInstanceRequest
@@ -72,6 +98,12 @@ public sealed record CreateInstanceRequest
     public string? IdempotencyKey { get; init; }
     public string? RerunOfInstanceId { get; init; }
     public int MaxAttempts { get; init; } = 5;
+
+    /// <summary>The principal that started the instance; see <see cref="WorkflowInstance.InitiatorId"/>.</summary>
+    public string? InitiatorId { get; init; }
+
+    /// <summary>The instance's own lifetime; see <see cref="WorkflowInstance.MaxLifetime"/>.</summary>
+    public TimeSpan? MaxLifetime { get; init; }
 }
 
 public sealed record InstanceQuery
@@ -218,7 +250,16 @@ public static class WorkflowEventTypes
     public const string ApprovalRequested = "approval.requested";
     public const string ApprovalDecided = "approval.decided";
     public const string ApprovalExpired = "approval.expired";
+
+    /// <summary>An approval escalated on its first expiry: its new assignees and its new expiry.</summary>
+    public const string ApprovalEscalated = "approval.escalated";
     public const string WorkflowWarning = "workflow.warning";
+
+    /// <summary>
+    /// The run stopped at a superstep boundary when asked to — by the drain or by a node — and the
+    /// instance is claimable from the checkpoint it names, on any replica.
+    /// </summary>
+    public const string WorkflowYielded = "workflow.yielded";
     public const string WorkflowOutput = "workflow.output";
     public const string WorkflowTerminated = "workflow.terminated";
     public const string InstanceCancelled = "instance.cancelled";
@@ -233,8 +274,8 @@ public static class WorkflowEventTypes
         WorkflowStarted, SuperstepStarted, SuperstepCompleted,
         ExecutorInvoked, ExecutorCompleted, ExecutorFailed,
         LlmDelta, LlmCompleted, AgentUpdate, AgentResponse, RequestPending, RequestAnswered, WorkflowWaiting,
-        ApprovalRequested, ApprovalDecided, ApprovalExpired,
-        WorkflowWarning, WorkflowOutput, WorkflowTerminated,
+        ApprovalRequested, ApprovalDecided, ApprovalExpired, ApprovalEscalated,
+        WorkflowWarning, WorkflowYielded, WorkflowOutput, WorkflowTerminated,
         InstanceCancelled, InstanceRerunRequested, InstanceSuspended,
         InstanceResumed, InstanceRetryForced, Heartbeat
     };
@@ -249,6 +290,9 @@ public static class WorkflowEventTypes
 public sealed record InstanceLogEntry
 {
     public required string InstanceId { get; init; }
+
+    /// <summary>The tenant of the instance the entry belongs to.</summary>
+    public string? TenantId { get; init; }
     public required long Sequence { get; init; }
     public required string Level { get; init; }
     public string? ExecutorId { get; init; }

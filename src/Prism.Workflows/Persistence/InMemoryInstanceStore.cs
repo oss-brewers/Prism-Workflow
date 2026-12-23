@@ -26,6 +26,7 @@ public sealed class InMemoryInstanceStore : IInstanceStore
     public ValueTask<WorkflowInstance> CreateAsync(CreateInstanceRequest request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
+        ScopeRules.RefuseForeign(request.TenantId, "instance");
         DateTimeOffset now = _clock.GetUtcNow();
 
         var instance = new WorkflowInstance
@@ -40,6 +41,8 @@ public sealed class InMemoryInstanceStore : IInstanceStore
             IdempotencyKey = request.IdempotencyKey,
             RerunOfInstanceId = request.RerunOfInstanceId,
             MaxAttempts = request.MaxAttempts,
+            InitiatorId = request.InitiatorId,
+            MaxLifetime = request.MaxLifetime,
             CreatedAt = now,
             UpdatedAt = now,
             Version = 1
@@ -68,13 +71,15 @@ public sealed class InMemoryInstanceStore : IInstanceStore
     }
 
     public ValueTask<WorkflowInstance?> GetAsync(string instanceId, CancellationToken cancellationToken)
-        => ValueTask.FromResult(_instances.TryGetValue(instanceId, out WorkflowInstance? instance) ? instance : null);
+        => ValueTask.FromResult(_instances.TryGetValue(instanceId, out WorkflowInstance? instance) && TenantScope.Permits(instance.TenantId)
+            ? instance
+            : null);
 
     public ValueTask<WorkflowInstance?> FindByIdempotencyKeyAsync(
         string tenantId, string idempotencyKey, CancellationToken cancellationToken)
         => ValueTask.FromResult(
             _idempotencyKeys.TryGetValue((tenantId, idempotencyKey), out string? instanceId) &&
-            _instances.TryGetValue(instanceId, out WorkflowInstance? instance)
+            _instances.TryGetValue(instanceId, out WorkflowInstance? instance) && TenantScope.Permits(instance.TenantId)
                 ? instance
                 : null);
 
@@ -82,7 +87,7 @@ public sealed class InMemoryInstanceStore : IInstanceStore
     {
         ArgumentNullException.ThrowIfNull(query);
 
-        IEnumerable<WorkflowInstance> results = _instances.Values;
+        IEnumerable<WorkflowInstance> results = _instances.Values.Where(i => TenantScope.Permits(i.TenantId));
 
         if (query.TenantId is { Length: > 0 } tenant)
         {
@@ -122,7 +127,7 @@ public sealed class InMemoryInstanceStore : IInstanceStore
     public ValueTask<bool> TryTransitionAsync(
         string instanceId, InstanceStatus from, InstanceStatus to, Action<InstanceMutation>? mutate, CancellationToken cancellationToken)
     {
-        if (!_instances.TryGetValue(instanceId, out WorkflowInstance? current))
+        if (!_instances.TryGetValue(instanceId, out WorkflowInstance? current) || !TenantScope.Permits(current.TenantId))
         {
             return ValueTask.FromResult(false);
         }
@@ -147,7 +152,7 @@ public sealed class InMemoryInstanceStore : IInstanceStore
 
         for (int attempt = 0; attempt < 8; attempt++)
         {
-            if (!_instances.TryGetValue(instanceId, out WorkflowInstance? current))
+            if (!_instances.TryGetValue(instanceId, out WorkflowInstance? current) || !TenantScope.Permits(current.TenantId))
             {
                 return ValueTask.FromResult(false);
             }
@@ -174,7 +179,13 @@ public sealed class InMemoryInstanceStore : IInstanceStore
 
     public ValueTask<IReadOnlyList<WorkflowInstance>> ClaimAsync(
         string replicaId, int max, TimeSpan leaseDuration, DateTimeOffset now, CancellationToken cancellationToken)
+        => ClaimAsync(replicaId, max, leaseDuration, now, new InstanceClaimOptions(), cancellationToken);
+
+    public ValueTask<IReadOnlyList<WorkflowInstance>> ClaimAsync(
+        string replicaId, int max, TimeSpan leaseDuration, DateTimeOffset now, InstanceClaimOptions options,
+        CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(options);
         if (max <= 0)
         {
             return ValueTask.FromResult<IReadOnlyList<WorkflowInstance>>([]);
@@ -186,6 +197,15 @@ public sealed class InMemoryInstanceStore : IInstanceStore
         // claimers must receive disjoint sets, never the same instance twice.
         lock (_claimLock)
         {
+            // Counted once, under the claim lock, and kept up to date as this claim takes more: the
+            // in-memory analogue of the count the SQL stores read in the claim's own statement.
+            Dictionary<string, int>? running = options.MaxConcurrentPerTenant is null
+                ? null
+                : _instances.Values
+                    .Where(i => IsRunningUnderLease(i, now))
+                    .GroupBy(i => i.TenantId, StringComparer.Ordinal)
+                    .ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
+
             foreach (WorkflowInstance instance in _instances.Values.OrderBy(i => i.CreatedAt))
             {
                 if (claimed.Count >= max)
@@ -193,7 +213,12 @@ public sealed class InMemoryInstanceStore : IInstanceStore
                     break;
                 }
 
-                if (!IsClaimable(instance, now))
+                if (!IsClaimable(instance, now) || !TenantScope.Permits(instance.TenantId))
+                {
+                    continue;
+                }
+
+                if (running is not null && running.GetValueOrDefault(instance.TenantId) >= options.MaxConcurrentPerTenant)
                 {
                     continue;
                 }
@@ -212,15 +237,52 @@ public sealed class InMemoryInstanceStore : IInstanceStore
                     mutation.ClearNextRetryAt = true;
                 }
 
-                WorkflowInstance updated = Apply(instance, mutation);
+                WorkflowInstance updated = Apply(instance, mutation, now);
                 if (_instances.TryUpdate(instance.InstanceId, updated, instance))
                 {
                     claimed.Add(updated);
+                    if (running is not null)
+                    {
+                        running[instance.TenantId] = running.GetValueOrDefault(instance.TenantId) + 1;
+                    }
                 }
             }
         }
 
         return ValueTask.FromResult<IReadOnlyList<WorkflowInstance>>(claimed);
+    }
+
+    /// <summary>Running with a live lease: what counts against a tenant's limit.</summary>
+    private static bool IsRunningUnderLease(WorkflowInstance instance, DateTimeOffset now)
+        => instance.Status == InstanceStatus.Running && instance.LeaseExpiresAt is { } expiry && expiry > now;
+
+    public ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+    {
+        if (!_instances.TryGetValue(instanceId, out WorkflowInstance? instance)
+            || !string.Equals(instance.TenantId, tenantId, StringComparison.Ordinal)
+            || !TenantScope.Permits(instance.TenantId)
+            || !_instances.TryRemove(KeyValuePair.Create(instanceId, instance)))
+        {
+            return ValueTask.FromResult(0);
+        }
+
+        if (instance.IdempotencyKey is { } key)
+        {
+            _idempotencyKeys.TryRemove(KeyValuePair.Create((instance.TenantId, key), instanceId));
+        }
+
+        return ValueTask.FromResult(1);
+    }
+
+    public async ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        int removed = 0;
+        foreach (WorkflowInstance instance in _instances.Values.Where(i => string.Equals(i.TenantId, tenantId, StringComparison.Ordinal)).ToArray())
+        {
+            removed += await DeleteForInstanceAsync(tenantId, instance.InstanceId, cancellationToken).ConfigureAwait(false);
+        }
+
+        return removed;
     }
 
     private static bool IsClaimable(WorkflowInstance instance, DateTimeOffset now)
@@ -258,7 +320,8 @@ public sealed class InMemoryInstanceStore : IInstanceStore
     public ValueTask<bool> RenewLeaseAsync(
         string instanceId, string replicaId, TimeSpan leaseDuration, CancellationToken cancellationToken)
     {
-        if (!_instances.TryGetValue(instanceId, out WorkflowInstance? current) || current.LeaseOwner != replicaId)
+        if (!_instances.TryGetValue(instanceId, out WorkflowInstance? current) || current.LeaseOwner != replicaId
+            || !TenantScope.Permits(current.TenantId))
         {
             return ValueTask.FromResult(false);
         }
@@ -274,7 +337,8 @@ public sealed class InMemoryInstanceStore : IInstanceStore
 
     public ValueTask ReleaseLeaseAsync(string instanceId, string replicaId, CancellationToken cancellationToken)
     {
-        if (_instances.TryGetValue(instanceId, out WorkflowInstance? current) && current.LeaseOwner == replicaId)
+        if (_instances.TryGetValue(instanceId, out WorkflowInstance? current) && current.LeaseOwner == replicaId
+            && TenantScope.Permits(current.TenantId))
         {
             WorkflowInstance updated = Apply(current, new InstanceMutation { ClearLease = true });
             _instances.TryUpdate(instanceId, updated, current);
@@ -283,7 +347,34 @@ public sealed class InMemoryInstanceStore : IInstanceStore
         return ValueTask.CompletedTask;
     }
 
-    private WorkflowInstance Apply(WorkflowInstance current, InstanceMutation m) => current with
+    private WorkflowInstance Apply(WorkflowInstance current, InstanceMutation m) => Apply(current, m, _clock.GetUtcNow());
+
+    /// <summary>
+    /// Applies a mutation, and keeps the instance's active time: a spell in <see cref="InstanceStatus.Running"/>
+    /// starts when the status enters it and is added to <see cref="WorkflowInstance.ActiveDuration"/> when it leaves.
+    /// </summary>
+    private WorkflowInstance Apply(WorkflowInstance current, InstanceMutation m, DateTimeOffset now)
+    {
+        InstanceStatus next = m.Status ?? current.Status;
+        bool wasRunning = current.Status == InstanceStatus.Running;
+        bool isRunning = next == InstanceStatus.Running;
+
+        TimeSpan active = current.ActiveDuration;
+        DateTimeOffset? since = current.RunningSince;
+        if (wasRunning && !isRunning)
+        {
+            active += since is { } start && now > start ? now - start : TimeSpan.Zero;
+            since = null;
+        }
+        else if (!wasRunning && isRunning)
+        {
+            since = now;
+        }
+
+        return ApplyFields(current, m) with { ActiveDuration = active, RunningSince = since };
+    }
+
+    private WorkflowInstance ApplyFields(WorkflowInstance current, InstanceMutation m) => current with
     {
         Status = m.Status ?? current.Status,
         ResultJson = m.ResultJson ?? current.ResultJson,

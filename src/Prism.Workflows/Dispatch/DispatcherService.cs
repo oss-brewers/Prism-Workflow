@@ -105,6 +105,9 @@ public sealed class DispatcherService : BackgroundService
 
     private volatile bool _claiming = true;
 
+    /// <summary>The runs this process holds, so that the drain can ask each to yield.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, WorkflowRunner> _running = new(StringComparer.Ordinal);
+
     /// <summary>
     /// Cancelled when the service stops. Runs claimed by <see cref="TryClaimAsync"/> are started
     /// outside the polling loop, and stop with the service as the polled ones do.
@@ -139,6 +142,25 @@ public sealed class DispatcherService : BackgroundService
 
     public void StopClaiming() => _claiming = false;
 
+    /// <summary>How many runs this process holds now.</summary>
+    public int RunningCount => _running.Count;
+
+    /// <summary>
+    /// Asks every run this process holds to stop at its next superstep boundary and park claimable,
+    /// which is what the drain does before it waits.
+    /// </summary>
+    public int RequestYieldAll()
+    {
+        int asked = 0;
+        foreach (WorkflowRunner runner in _running.Values)
+        {
+            runner.RequestYield();
+            asked++;
+        }
+
+        return asked;
+    }
+
     /// <summary>
     /// Claims one instance now, on this replica, and starts running it — the dispatcher's polling
     /// loop remains for everything else. Returns false, starting nothing, when this replica is
@@ -161,6 +183,7 @@ public sealed class DispatcherService : BackgroundService
             return false;
         }
 
+        using IDisposable scope = TenantScope.BeginSystem("dispatcher: direct claim");
         WorkflowInstance? current = await _instances.GetAsync(instanceId, cancellationToken).ConfigureAwait(false);
         DateTimeOffset now = _clock.GetUtcNow();
         if (current is null
@@ -268,12 +291,15 @@ public sealed class DispatcherService : BackgroundService
             return 0;
         }
 
-        IReadOnlyList<WorkflowInstance> leases = await _instances.ClaimAsync(
-            _replicaId,
-            Math.Min(capacity, _options.ClaimBatchSize),
-            _options.Lease.Duration,
-            _clock.GetUtcNow(),
-            cancellationToken).ConfigureAwait(false);
+        // The claim spans tenants by design: it is the one read of the run path that does.
+        using IDisposable scope = TenantScope.BeginSystem("dispatcher: claim");
+        int max = Math.Min(capacity, _options.ClaimBatchSize);
+        IReadOnlyList<WorkflowInstance> leases = _options.MaxConcurrentInstancesPerTenant is { } perTenant
+            ? await _instances.ClaimAsync(
+                _replicaId, max, _options.Lease.Duration, _clock.GetUtcNow(),
+                new InstanceClaimOptions { MaxConcurrentPerTenant = perTenant }, cancellationToken).ConfigureAwait(false)
+            : await _instances.ClaimAsync(
+                _replicaId, max, _options.Lease.Duration, _clock.GetUtcNow(), cancellationToken).ConfigureAwait(false);
 
         foreach (WorkflowInstance instance in leases)
         {
@@ -338,6 +364,7 @@ public sealed class DispatcherService : BackgroundService
     /// <summary>Runs one leased instance to a stopping point. Public for deterministic testing.</summary>
     public async Task RunLeasedAsync(WorkflowInstance instance, IDisposable slot, CancellationToken cancellationToken)
     {
+        using IDisposable scope = TenantScope.Begin(instance.TenantId);
         using (slot)
         {
             using var renewal = new CancellationTokenSource();
@@ -363,7 +390,20 @@ public sealed class DispatcherService : BackgroundService
                 }
 
                 WorkflowRunner runner = _runners.Create(instance);
-                await runner.RunAsync(instance, linked.Token).ConfigureAwait(false);
+                _running[instance.InstanceId] = runner;
+                if (!_claiming)
+                {
+                    runner.RequestYield();   // claimed just as the drain began
+                }
+
+                try
+                {
+                    await runner.RunAsync(instance, linked.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    _running.TryRemove(instance.InstanceId, out _);
+                }
             }
             catch (OperationCanceledException) when (signalled.IsCancellationRequested)
             {
@@ -460,6 +500,7 @@ public sealed class ExpirySweeperService : BackgroundService
             try
             {
                 await Task.Delay(interval, _clock, stoppingToken).ConfigureAwait(false);
+                using IDisposable scope = TenantScope.BeginSystem("approval expiry sweep");
                 int swept = await _approvals.SweepExpiredAsync(stoppingToken).ConfigureAwait(false);
                 if (swept > 0)
                 {

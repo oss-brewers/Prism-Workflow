@@ -97,6 +97,9 @@ public interface IWorkflowAuditRecorder
 public sealed record AuditRecordRoot
 {
     public required string InstanceId { get; init; }
+
+    /// <summary>The tenant of the instance the record belongs to.</summary>
+    public string? TenantId { get; init; }
     public required string WorkflowName { get; init; }
     public required string WorkflowVersion { get; init; }
     public required string RootKind { get; init; }
@@ -112,6 +115,9 @@ public sealed record AuditRecordEntry
 {
     public required Guid Id { get; init; }
     public required string InstanceId { get; init; }
+
+    /// <summary>The tenant of the instance the entry belongs to.</summary>
+    public string? TenantId { get; init; }
     public required string SectionKind { get; init; }
     public string? Key { get; init; }
     public required string PayloadJson { get; init; }
@@ -146,6 +152,24 @@ public interface IAuditRecordStore
         string? status,
         int limit,
         CancellationToken cancellationToken);
+
+    /// <summary>Deletes the record of one instance, root and entries. Returns the number of rows removed.</summary>
+    /// <remarks>A default member that throws, so a store written before erasure still compiles and says what it lacks.</remarks>
+    ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+        => throw Erasure.NotSupported(this);
+
+    /// <summary>Deletes every record of one tenant. Returns the number of rows removed.</summary>
+    ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+        => throw Erasure.NotSupported(this);
+}
+
+/// <summary>Helpers shared by the erasure members of the store interfaces.</summary>
+public static class Erasure
+{
+    /// <summary>The exception a store that predates erasure throws: it names the store and what it lacks.</summary>
+    public static NotSupportedException NotSupported(object store)
+        => new($"{store.GetType().FullName} does not implement erasure. Implement DeleteForInstanceAsync and " +
+               "DeleteForTenantAsync, and run the erasure contract of PrismAI.Workflow.Testing against it.");
 }
 
 /// <summary>Statuses the framework writes; a workflow may use its own beyond these.</summary>

@@ -1,0 +1,60 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>Prism.Workflows.Stores.PostgreSql</RootNamespace>
+    <AssemblyName>Prism.Workflows.Stores.PostgreSql</AssemblyName>
+  </PropertyGroup>
+
+  <PropertyGroup Label="Package">
+    <IsPackable>true</IsPackable>
+    <PackageId>PrismAI.Workflow.Stores.PostgreSql</PackageId>
+    <Version>1.0.0</Version>
+    <Title>Prism AI Workflow - PostgreSQL stores</Title>
+    <Authors>OSS Brewers</Authors>
+    <Company>oss-brewers</Company>
+    <Product>Prism AI Workflow</Product>
+    <Description>
+      PostgreSQL implementations of every Prism AI Workflow store: instances, events, logs, approvals,
+      request-port requests, gate policies, audit, audit records, blobs, domain-event subscriptions,
+      checkpoints and the cache, over Npgsql with no object-relational mapper. Versioned migrations in the
+      schema prism_workflow, an owner and an application role, and row-level security on every table keyed
+      by the tenant of the current TenantScope. One call, AddPostgreSqlStores, leaves nothing in memory.
+    </Description>
+    <PackageTags>workflow;agent-framework;durable;storage;postgresql;npgsql;row-level-security;dotnet</PackageTags>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/oss-brewers/Prism-Workflow</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/oss-brewers/Prism-Workflow</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageIcon>icon.png</PackageIcon>
+    <PackageReleaseNotes>See https://github.com/oss-brewers/Prism-Workflow/blob/master/CHANGELOG.md</PackageReleaseNotes>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+    <Copyright>Copyright (c) 2026 OSS Brewers</Copyright>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <EmbedUntrackedSources>true</EmbedUntrackedSources>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="../../LICENSE" Pack="true" PackagePath="\" />
+    <None Include="../../assets/icon.png" Pack="true" PackagePath="\" Visible="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The scripts are the schema: embedded, ordered by their number, and checksummed when applied. -->
+    <EmbeddedResource Include="Migrations/*.sql" LogicalName="Prism.Workflows.Stores.PostgreSql.Migrations.%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Prism.Workflows/Prism.Workflows.csproj" />
+    <PackageReference Include="Npgsql" Version="11.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Prism.Workflows.PostgreSqlTests" />
+    <InternalsVisibleTo Include="Prism.Workflows.Messaging.PostgreSql" />
+  </ItemGroup>
+</Project>

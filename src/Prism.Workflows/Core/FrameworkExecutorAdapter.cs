@@ -173,9 +173,26 @@ internal sealed class FrameworkExecutorAdapter(Executor inner) : Executor(inner.
                 case GateOutcomeKind.ProceedApproved:
                     input = outcome.ModifiedInput is { } amended ? BindAmended(amended, clrType ?? message.GetType()) : message;
                     break;
+
+                case GateOutcomeKind.ProceedRejected:
+                    // The wrapped executor runs on the message it parked on; the rejection is in
+                    // ApprovalContext for one that looks.
+                    break;
             }
+
+            using (ApprovalContext.Begin(outcome.Outcome))
+            {
+                await InvokeAsync(input, deliveredAs, context, cancellationToken).ConfigureAwait(false);
+            }
+
+            return;
         }
 
+        await InvokeAsync(input, deliveredAs, context, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async ValueTask InvokeAsync(object input, TypeId deliveredAs, IWorkflowContext context, CancellationToken cancellationToken)
+    {
         var invocation = new ExecutorInvocationContext
         {
             InstanceId = Runtime.InstanceId,
@@ -187,6 +204,7 @@ internal sealed class FrameworkExecutorAdapter(Executor inner) : Executor(inner.
             Services = Runtime.Services
         };
         invocation.Items[DeliveredTypeKey] = deliveredAs;
+        invocation.Items[MiddlewareContextKeys.ApprovalOutcome] = ApprovalContext.Current;
 
         long start = Stopwatch.GetTimestamp();
         try

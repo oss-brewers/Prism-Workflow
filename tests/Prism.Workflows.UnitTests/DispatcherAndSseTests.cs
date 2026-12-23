@@ -471,8 +471,9 @@ public class WorkflowHostOptionsTests
         options.Checkpoint.InlineThresholdBytes.Should().Be(256 * 1024);
         options.Retry.MaxAttempts.Should().Be(5);
         options.Sse.HeartbeatSeconds.Should().Be(15);
-        options.Retention.CheckpointDays.Should().Be(7);
-        options.Retention.InstanceDays.Should().Be(90);
+        options.Retention.InstanceDays.Should().BeNull("retention is off until a deployment sets its periods");
+        options.Retention.AuditDays.Should().BeNull();
+        options.Retention.IsEnabled.Should().BeFalse();
     }
 
     [Fact]
@@ -481,14 +482,6 @@ public class WorkflowHostOptionsTests
         var lease = new LeaseOptions();
         lease.Renewal.Should().BeLessThan(lease.Duration / 2,
             "renewal must have time to retry before the lease expires");
-    }
-
-    [Fact]
-    public void Event_retention_outlives_checkpoint_retention()
-    {
-        var options = new WorkflowHostOptions();
-        options.Events.RetentionDays.Should().BeGreaterThan(options.Retention.CheckpointDays,
-            "an instance should stay explainable after it stops being resumable");
     }
 
     [Fact]

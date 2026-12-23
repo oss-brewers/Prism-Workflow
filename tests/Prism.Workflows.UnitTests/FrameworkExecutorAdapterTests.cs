@@ -303,7 +303,8 @@ public class FrameworkExecutorAdapterTests
         => new(_approvals, _instances, new DirectNotificationSink(_events), _sequencer, null, _clock);
 
     private static ClaimsPrincipal Approver()
-        => new(new ClaimsIdentity([new Claim(ClaimTypes.NameIdentifier, "alice")], "test"));
+        => new(new ClaimsIdentity(
+            [new Claim(ClaimTypes.NameIdentifier, "alice"), new Claim(ClaimTypes.Role, "prism.workflow.approve")], "test"));
 
     private async Task<RunOutcome> RunAsync(
         IWorkflowDefinition definition,

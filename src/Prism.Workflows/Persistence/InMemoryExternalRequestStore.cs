@@ -15,6 +15,7 @@ public sealed class InMemoryExternalRequestStore : IExternalRequestStore
     public ValueTask<ExternalRequestRecord> AddAsync(ExternalRequestRecord request, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
+        ScopeRules.RefuseForeign(request.TenantId, "request");
 
         lock (_sync)
         {
@@ -34,7 +35,8 @@ public sealed class InMemoryExternalRequestStore : IExternalRequestStore
     {
         lock (_sync)
         {
-            return ValueTask.FromResult(_requests.TryGetValue((instanceId, requestId), out ExternalRequestRecord? request) ? request : null);
+            return ValueTask.FromResult(_requests.TryGetValue((instanceId, requestId), out ExternalRequestRecord? request)
+                                        && TenantScope.Permits(request.TenantId) ? request : null);
         }
     }
 
@@ -43,7 +45,7 @@ public sealed class InMemoryExternalRequestStore : IExternalRequestStore
         lock (_sync)
         {
             return ValueTask.FromResult<IReadOnlyList<ExternalRequestRecord>>(
-                [.. _requests.Values.Where(r => r.InstanceId == instanceId).OrderBy(r => r.CreatedAt)]);
+                [.. _requests.Values.Where(r => r.InstanceId == instanceId && TenantScope.Permits(r.TenantId)).OrderBy(r => r.CreatedAt)]);
         }
     }
 
@@ -56,7 +58,8 @@ public sealed class InMemoryExternalRequestStore : IExternalRequestStore
         lock (_sync)
         {
             if (!_requests.TryGetValue((instanceId, requestId), out ExternalRequestRecord? current)
-                || current.State != ExternalRequestState.Pending)
+                || current.State != ExternalRequestState.Pending
+                || !TenantScope.Permits(current.TenantId))
             {
                 return ValueTask.FromResult(false);
             }
@@ -77,12 +80,32 @@ public sealed class InMemoryExternalRequestStore : IExternalRequestStore
         lock (_sync)
         {
             foreach (ExternalRequestRecord request in _requests.Values
-                         .Where(r => r.InstanceId == instanceId && r.State == ExternalRequestState.Pending).ToArray())
+                         .Where(r => r.InstanceId == instanceId && r.State == ExternalRequestState.Pending && TenantScope.Permits(r.TenantId)).ToArray())
             {
                 _requests[(instanceId, request.RequestId)] = request with { State = ExternalRequestState.Cancelled };
             }
         }
 
         return ValueTask.CompletedTask;
+    }
+
+    public ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+        => ValueTask.FromResult(Delete(r => r.InstanceId == instanceId && string.Equals(r.TenantId, tenantId, StringComparison.Ordinal)));
+
+    public ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+        => ValueTask.FromResult(Delete(r => string.Equals(r.TenantId, tenantId, StringComparison.Ordinal)));
+
+    private int Delete(Func<ExternalRequestRecord, bool> match)
+    {
+        lock (_sync)
+        {
+            ExternalRequestRecord[] doomed = [.. _requests.Values.Where(match).Where(r => TenantScope.Permits(r.TenantId))];
+            foreach (ExternalRequestRecord request in doomed)
+            {
+                _requests.Remove((request.InstanceId, request.RequestId));
+            }
+
+            return doomed.Length;
+        }
     }
 }

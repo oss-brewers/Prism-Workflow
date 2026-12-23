@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -16,7 +16,12 @@
   </PropertyGroup>
 
   <PropertyGroup>
-    <AgentFrameworkVersion>1.28.0</AgentFrameworkVersion>
-    <MicrosoftExtensionsVersion>10.0.13</MicrosoftExtensionsVersion>
+    <AgentFrameworkVersion>1.29.0</AgentFrameworkVersion>
+    <MicrosoftExtensionsVersion>11.0.1</MicrosoftExtensionsVersion>
+    <!-- 11.1.0, not 11.0.1: Prism Gateway 1.0.0-alpha.1 needs at least 11.1.0, as in Prism-Agents. -->
+    <MicrosoftExtensionsAIVersion>11.1.0</MicrosoftExtensionsAIVersion>
+    <AspNetCoreVersion>11.0.1</AspNetCoreVersion>
+    <!-- Prism Gateway, from ../Prism-Gateway/build/local-feed until it is published (nuget.config). -->
+    <PrismGatewayVersion>1.0.0-alpha.1</PrismGatewayVersion>
   </PropertyGroup>
 </Project>

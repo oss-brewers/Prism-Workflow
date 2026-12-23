@@ -10,6 +10,9 @@ public sealed record CheckpointRecord
 {
     public required string SessionId { get; init; }
     public required string CheckpointId { get; init; }
+
+    /// <summary>The tenant of the instance, taken from the <see cref="Abstractions.TenantScope"/> it was written in.</summary>
+    public string? TenantId { get; init; }
     public string? ParentCheckpointId { get; init; }
     public byte[]? Payload { get; init; }
     public string? BlobUri { get; init; }
@@ -31,7 +34,7 @@ public sealed record CheckpointRecord
 /// superstep at datetime precision; ids are monotonic, so the tiebreak keeps the order total.
 /// </para>
 /// </remarks>
-public sealed class OverflowCheckpointStore : ICheckpointStore<JsonElement>
+public sealed class OverflowCheckpointStore : ICheckpointStore<JsonElement>, ICheckpointMaintenance
 {
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, CheckpointRecord>> _checkpoints =
         new(StringComparer.Ordinal);
@@ -72,6 +75,7 @@ public sealed class OverflowCheckpointStore : ICheckpointStore<JsonElement>
         {
             SessionId = sessionId,
             CheckpointId = checkpointId,
+            TenantId = Abstractions.TenantScope.CurrentTenant,
             ParentCheckpointId = parent?.CheckpointId,
             Payload = inline,
             BlobUri = blobUri,
@@ -92,7 +96,7 @@ public sealed class OverflowCheckpointStore : ICheckpointStore<JsonElement>
             return ValueTask.FromResult<IEnumerable<CheckpointInfo>>([]);
         }
 
-        IEnumerable<CheckpointRecord> records = session.Values;
+        IEnumerable<CheckpointRecord> records = session.Values.Where(r => Abstractions.TenantScope.Permits(r.TenantId));
         if (withParent is not null)
         {
             records = records.Where(r => r.ParentCheckpointId == withParent.CheckpointId);
@@ -112,7 +116,8 @@ public sealed class OverflowCheckpointStore : ICheckpointStore<JsonElement>
         ArgumentNullException.ThrowIfNull(key);
 
         if (!_checkpoints.TryGetValue(sessionId, out ConcurrentDictionary<string, CheckpointRecord>? session) ||
-            !session.TryGetValue(key.CheckpointId, out CheckpointRecord? record))
+            !session.TryGetValue(key.CheckpointId, out CheckpointRecord? record) ||
+            !Abstractions.TenantScope.Permits(record.TenantId))
         {
             throw new KeyNotFoundException($"Checkpoint '{key.CheckpointId}' not found for session '{sessionId}'.");
         }
@@ -126,8 +131,57 @@ public sealed class OverflowCheckpointStore : ICheckpointStore<JsonElement>
     /// <summary>Checkpoint metadata for the control plane. Not part of the framework contract.</summary>
     public IReadOnlyList<CheckpointRecord> Describe(string sessionId)
         => _checkpoints.TryGetValue(sessionId, out ConcurrentDictionary<string, CheckpointRecord>? session)
-            ? session.Values.OrderBy(r => r.CommittedAt).ThenBy(r => r.CheckpointId, StringComparer.Ordinal).ToArray()
+            ? session.Values.Where(r => Abstractions.TenantScope.Permits(r.TenantId)).OrderBy(r => r.CommittedAt).ThenBy(r => r.CheckpointId, StringComparer.Ordinal).ToArray()
             : [];
+
+    public async ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+    {
+        if (!_checkpoints.TryGetValue(instanceId, out ConcurrentDictionary<string, CheckpointRecord>? session))
+        {
+            return 0;
+        }
+
+        int removed = 0;
+        foreach (CheckpointRecord record in session.Values.ToArray())
+        {
+            if ((record.TenantId is not null && !string.Equals(record.TenantId, tenantId, StringComparison.Ordinal))
+                || !Abstractions.TenantScope.Permits(record.TenantId))
+            {
+                continue;
+            }
+
+            if (record.BlobUri is { } uri && _blobs is not null)
+            {
+                await _blobs.DeleteAsync(uri, cancellationToken).ConfigureAwait(false);
+            }
+
+            if (session.TryRemove(record.CheckpointId, out _))
+            {
+                removed++;
+            }
+        }
+
+        if (session.IsEmpty)
+        {
+            _checkpoints.TryRemove(instanceId, out _);
+        }
+
+        return removed;
+    }
+
+    public async ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+    {
+        int removed = 0;
+        foreach ((string sessionId, ConcurrentDictionary<string, CheckpointRecord> session) in _checkpoints.ToArray())
+        {
+            if (session.Values.Any(r => string.Equals(r.TenantId, tenantId, StringComparison.Ordinal)))
+            {
+                removed += await DeleteForInstanceAsync(tenantId, sessionId, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
+        return removed;
+    }
 
     /// <summary>Retention pruning. Returns the number of checkpoints removed.</summary>
     public int Prune(DateTimeOffset olderThan)

@@ -373,6 +373,10 @@ public sealed class LibraryHost : IAsyncDisposable
     {
         _app = app;
         Client = app.GetTestClient();
+
+        // Every route that takes an instance id checks the caller's tenant, and these tests run as t1.
+        // A request that names its own tenant keeps it: a default header is added only when absent.
+        Client.DefaultRequestHeaders.Add("X-Tenant-Id", "t1");
     }
 
     public HttpClient Client { get; }

@@ -23,6 +23,27 @@ public static class GatePolicyRules
         _ => 0
     };
 
+    /// <summary>Higher is stricter: what an approval nobody decided does to the instance.</summary>
+    private static int Strictness(ExpiryAction action) => action switch
+    {
+        ExpiryAction.DeadStop => 3,
+        ExpiryAction.Reject => 2,
+        ExpiryAction.Escalate => 1,
+        _ => 0
+    };
+
+    /// <summary>Higher is stricter: a rejection that ends the instance over one the node may act on.</summary>
+    private static int Strictness(RejectionAction action) => action == RejectionAction.DeadStop ? 1 : 0;
+
+    /// <summary>The declared assignees the candidate leaves out. An empty candidate list means anyone, which leaves out everyone named.</summary>
+    private static string[] Missing(IReadOnlyList<string> declared, IReadOnlyList<string> candidate)
+        => [.. declared.Where(d => !candidate.Contains(d, StringComparer.OrdinalIgnoreCase))];
+
+    private static IReadOnlyList<string> Union(IReadOnlyList<string> declared, IReadOnlyList<string> candidate)
+        => declared.Count == 0
+            ? candidate
+            : [.. declared.Concat(candidate).Distinct(StringComparer.OrdinalIgnoreCase)];
+
     /// <summary>
     /// The ways <paramref name="candidate"/> weakens <paramref name="declared"/>, empty when it does
     /// not. Always empty for an unlocked declaration.
@@ -64,6 +85,30 @@ public static class GatePolicyRules
         {
             violations.Add("OnExpiry cannot be set to AutoApprove.");
         }
+        else if (Strictness(candidate.OnExpiry) < Strictness(declared.OnExpiry))
+        {
+            violations.Add($"OnExpiry cannot be weakened from '{declared.OnExpiry}' to '{candidate.OnExpiry}'.");
+        }
+
+        if (Missing(declared.Assignees, candidate.Assignees) is { Length: > 0 } removed)
+        {
+            violations.Add($"Assignees cannot drop {string.Join(", ", removed.Select(a => $"'{a}'"))}; approvers may only be added.");
+        }
+
+        if (Missing(declared.EscalationAssignees, candidate.EscalationAssignees) is { Length: > 0 } removedEscalation)
+        {
+            violations.Add($"EscalationAssignees cannot drop {string.Join(", ", removedEscalation.Select(a => $"'{a}'"))}.");
+        }
+
+        if (candidate.Expiry > declared.Expiry)
+        {
+            violations.Add($"Expiry cannot be lengthened beyond {declared.Expiry}; it may only be shortened.");
+        }
+
+        if (Strictness(candidate.OnRejection) < Strictness(declared.OnRejection))
+        {
+            violations.Add($"OnRejection cannot be weakened from '{declared.OnRejection}' to '{candidate.OnRejection}'.");
+        }
 
         return violations;
     }
@@ -96,9 +141,24 @@ public static class GatePolicyRules
             RequiredApprovers = Math.Max(candidate.RequiredApprovers, declared.RequiredApprovers),
             AllowModification = candidate.AllowModification && declared.AllowModification,
             RequireSegregationOfDuties = candidate.RequireSegregationOfDuties || declared.RequireSegregationOfDuties,
-            OnExpiry = candidate.OnExpiry == ExpiryAction.AutoApprove && declared.OnExpiry != ExpiryAction.AutoApprove
+            OnExpiry = Strictness(candidate.OnExpiry) < Strictness(declared.OnExpiry)
                 ? declared.OnExpiry
                 : candidate.OnExpiry,
+
+            // Assignees, quorum, expiry and the expiry action are a floor: a tenant can add approvers
+            // and shorten the window, never remove an approver or lengthen it.
+            Assignees = Union(declared.Assignees, candidate.Assignees),
+            EscalationAssignees = Union(declared.EscalationAssignees, candidate.EscalationAssignees),
+            Expiry = candidate.Expiry < declared.Expiry ? candidate.Expiry : declared.Expiry,
+            EscalationWindow = (declared.EscalationWindow, candidate.EscalationWindow) switch
+            {
+                ({ } d, { } c) => c < d ? c : d,
+                (var d, var c) => d ?? c
+            },
+            OnRejection = Strictness(candidate.OnRejection) < Strictness(declared.OnRejection)
+                ? declared.OnRejection
+                : candidate.OnRejection,
+            Ungated = declared.Ungated,
             Locked = true
         };
     }

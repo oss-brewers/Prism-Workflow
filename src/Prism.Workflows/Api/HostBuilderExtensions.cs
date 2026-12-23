@@ -72,12 +72,17 @@ public sealed class WorkflowHostBuilder
         return this;
     }
 
-    /// <summary>OpenTelemetry, request/response logging, and LLM drift monitoring.</summary>
+    /// <summary>
+    /// OpenTelemetry, request/response logging, and LLM drift monitoring. Drift monitoring is frozen
+    /// and off unless <c>Drift:Enabled</c> is set: a deployment that wants a model's behaviour governed
+    /// uses an agent node of Prism-Agents.
+    /// </summary>
     public WorkflowHostBuilder AddBuiltInMiddleware()
     {
         Services.AddSingleton<IWorkflowMiddleware, OpenTelemetryWorkflowMiddleware>();
         Services.AddSingleton<IExecutorMiddleware, OpenTelemetryExecutorMiddleware>();
-        Services.AddSingleton<IExecutorMiddleware, RequestResponseLoggingMiddleware>();
+        Services.AddSingleton<IExecutorMiddleware>(sp => ActivatorUtilities.CreateInstance<RequestResponseLoggingMiddleware>(
+            sp, sp.GetRequiredService<IOptions<WorkflowHostOptions>>().Value.Logging));
 
         Services.TryAddSingleton<IDriftBaselineStore>(_ => new InMemoryDriftBaselineStore());
         Services.TryAddSingleton<IDriftAlertSink, CollectingDriftAlertSink>();
@@ -86,7 +91,10 @@ public sealed class WorkflowHostBuilder
             sp.GetRequiredService<IDriftAlertSink>(),
             sp.GetRequiredService<IOptions<WorkflowHostOptions>>().Value.Drift,
             sp.GetService<ILogger<LlmDriftMiddleware>>(),
-            clock: sp.GetRequiredService<TimeProvider>()));
+            clock: sp.GetRequiredService<TimeProvider>())
+        {
+            Enabled = sp.GetRequiredService<IOptions<WorkflowHostOptions>>().Value.Drift.Enabled
+        });
 
         return this;
     }
@@ -186,13 +194,29 @@ public static class HostBuilderExtensions
 
         if (configuration is not null)
         {
+            // The old section first, the new one over it: a key set in both takes the new value.
+            IConfigurationSection legacy = configuration.GetSection(WorkflowHostOptions.LegacySectionName);
+            if (legacy.Exists())
+            {
+                services.Configure<WorkflowHostOptions>(legacy);
+            }
+
             services.Configure<WorkflowHostOptions>(configuration.GetSection(WorkflowHostOptions.SectionName));
+            services.AddSingleton(new LegacyConfigurationKeys(LegacyConfigurationKeys.Find(configuration)));
+            services.AddHostedService<LegacyConfigurationReporter>();
         }
         if (configure is not null)
         {
             services.Configure(configure);
         }
-        services.AddOptions<WorkflowHostOptions>();
+        services.AddOptions<WorkflowHostOptions>()
+            .Validate(
+                o => o.Checkpoint.Cadence == CheckpointCadence.SuperStep,
+                "Checkpoint:Cadence must be SuperStep: parking, resumption and the yield at a superstep boundary need a checkpoint per superstep.")
+            .Validate(
+                o => o.MaxConcurrentInstancesPerTenant is null or > 0,
+                "MaxConcurrentInstancesPerTenant must be positive when set.")
+            .ValidateOnStart();
 
         services.TryAddSingleton(TimeProvider.System);
 
@@ -214,6 +238,7 @@ public static class HostBuilderExtensions
             sp.GetRequiredService<IOptions<WorkflowHostOptions>>().Value.Checkpoint.InlineThresholdBytes,
             sp.GetRequiredService<TimeProvider>()));
         services.TryAddSingleton<ICheckpointStore<JsonElement>>(sp => sp.GetRequiredService<OverflowCheckpointStore>());
+        services.TryAddSingleton<ICheckpointMaintenance>(sp => sp.GetRequiredService<OverflowCheckpointStore>());
         services.TryAddSingleton<ICheckpointDescriber, CheckpointDescriber>();
 
         // Events
@@ -254,15 +279,22 @@ public static class HostBuilderExtensions
         services.TryAddSingleton<IDomainEventBroker>(sp => sp.GetRequiredService<IMessagingAdapter>().DomainEventBroker);
         services.TryAddSingleton<IControlChannel>(sp => sp.GetRequiredService<IMessagingAdapter>().ControlChannel);
 
-        // Token prices, bound from Prism:Llm:Pricing:<model>. Absent by default: a host that has
-        // not been told its rates reports cost as unknown rather than as zero.
+        // Token prices, bound from Prism:Workflow:Llm:Pricing:<model>. Obsolete: Prism Gateway prices
+        // model calls, and the model node reads its cost from the gateway's usage. Consulted only on
+        // the resolver path, until the next major version removes both.
+#pragma warning disable CS0618
         services.TryAddSingleton<IModelPricing>(_ => new ModelPricing(
-            configuration?.GetSection("Prism:Llm:Pricing").GetChildren().ToDictionary(
+            LegacyConfigurationKeys.PricingSection(configuration)?.GetChildren().ToDictionary(
                 section => section.Key,
                 section => new ModelPrice(
                     section.GetValue<decimal>("InputPerMillion"),
                     section.GetValue<decimal>("OutputPerMillion")),
                 StringComparer.OrdinalIgnoreCase)));
+#pragma warning restore CS0618
+
+        // Where the model node takes its client from: checked at start-up (FL-6).
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IHostedService, ModelNodeStartupCheck>(sp => new ModelNodeStartupCheck(
+            sp, configuration ?? sp.GetService<IConfiguration>(), sp.GetService<ILogger<ModelNodeStartupCheck>>())));
 
         // Runtime
         services.TryAddSingleton<IWorkflowRegistry>(sp =>
@@ -291,14 +323,26 @@ public static class HostBuilderExtensions
             sp.GetRequiredService<IWorkflowInspector>(),
             sp.GetRequiredService<IGatePolicyStore>(),
             sp.GetService<IAuditStore>(),
-            sp.GetRequiredService<TimeProvider>()));
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<IOptions<WorkflowHostOptions>>().Value.Approvals));
         services.TryAddSingleton(sp => new MiddlewarePipelineFactory(
             sp.GetServices<IExecutorMiddleware>(), sp.GetServices<IWorkflowMiddleware>()));
-        services.TryAddSingleton<IApprovalService, ApprovalCoordinator>();
+        services.TryAddSingleton<IApprovalService>(sp => new ApprovalCoordinator(
+            sp.GetRequiredService<IApprovalStore>(),
+            sp.GetRequiredService<IInstanceStore>(),
+            sp.GetRequiredService<INotificationSink>(),
+            sp.GetRequiredService<NotificationSequencer>(),
+            sp.GetService<IAuditStore>(),
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetService<IEventStore>(),
+            sp.GetRequiredService<IOptions<WorkflowHostOptions>>().Value.Approvals,
+            sp.GetService<ILogger<ApprovalCoordinator>>()));
         services.TryAddSingleton<IApprovalCoordinator>(sp => sp.GetRequiredService<IApprovalService>());
         services.TryAddSingleton<IInstanceControl, InstanceControlService>();
         services.TryAddSingleton<IWorkflowRunnerFactory, WorkflowRunnerFactory>();
         services.TryAddSingleton<IInstanceLauncher, InstanceLauncher>();
+        services.TryAddSingleton<IInstanceEraser, InstanceEraser>();
+        services.TryAddSingleton<IHostMutex, InProcessHostMutex>();
 
         services.TryAddSingleton(sp =>
         {
@@ -329,8 +373,25 @@ internal sealed class CheckpointDescriber : ICheckpointDescriber
 internal sealed class WorkflowRunnerFactory : IWorkflowRunnerFactory
 {
     private readonly IServiceProvider _services;
+    private CachingGatePolicyStore? _cached;
 
     public WorkflowRunnerFactory(IServiceProvider services) => _services = services;
+
+    /// <summary>
+    /// The policy store as runs read it: cached for <c>Approvals:PolicyCacheSeconds</c>, so a run does
+    /// not query the store for every gated delivery. Zero reads the store every time.
+    /// </summary>
+    private IGatePolicyStore CachedGatePolicies()
+    {
+        IGatePolicyStore store = _services.GetRequiredService<IGatePolicyStore>();
+        int seconds = _services.GetRequiredService<IOptions<WorkflowHostOptions>>().Value.Approvals.PolicyCacheSeconds;
+        if (seconds <= 0)
+        {
+            return store;
+        }
+
+        return _cached ??= new CachingGatePolicyStore(store, TimeSpan.FromSeconds(seconds), _services.GetRequiredService<TimeProvider>());
+    }
 
     public WorkflowRunner Create(WorkflowInstance instance) => new(new WorkflowRunnerDependencies
     {
@@ -343,7 +404,7 @@ internal sealed class WorkflowRunnerFactory : IWorkflowRunnerFactory
         Approvals = _services.GetRequiredService<IApprovalStore>(),
         ApprovalService = _services.GetRequiredService<IApprovalService>(),
         ExternalRequests = _services.GetService<IExternalRequestStore>(),
-        GatePolicies = _services.GetRequiredService<IGatePolicyStore>(),
+        GatePolicies = CachedGatePolicies(),
         Audit = _services.GetRequiredService<IAuditStore>(),
         AuditRecords = _services.GetRequiredService<IAuditRecordStore>(),
         EventSubscriptions = _services.GetService<IDomainEventSubscriptionStore>(),

@@ -1,4 +1,6 @@
 using Prism.Workflows.Abstractions;
+using Prism.Workflows.Api;
+using Microsoft.Extensions.DependencyInjection;
 using Prism.Workflows.Core;
 using Prism.Workflows.Dispatch;
 using Prism.Workflows.Persistence;
@@ -18,7 +20,7 @@ public sealed class DispatchServicesTests
         ClaimBatchSize = 10,
         Lease = new LeaseOptions { DurationSeconds = 60, RenewalSeconds = 20 },
         Drain = new DrainOptions { GraceSeconds = 1 },
-        Retention = new RetentionOptions { InstanceDays = 90, CheckpointDays = 7, AuditDays = 365 }
+        Retention = new RetentionOptions { InstanceDays = 90, AuditDays = 365 }
     });
 
     [Fact]
@@ -146,10 +148,12 @@ public sealed class DispatchServicesTests
     [Fact]
     public async Task RetentionService_RunsCycleWithoutError()
     {
-        var events = new InMemoryEventStore();
         var audit = new InMemoryAuditStore();
+        var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection()
+            .AddSingleton<IInstanceStore>(_store)
+            .BuildServiceProvider();
         var retention = new RetentionService(
-            _store, events, audit, _options, NullLogger<RetentionService>.Instance);
+            _store, audit, new InstanceEraser(services, _store), new InProcessHostMutex(), _options, NullLogger<RetentionService>.Instance);
 
         // Pre-seed a completed old instance
         var oldInstance = await _store.CreateAsync(TestFactory.CreateRequest("old-inst"), CancellationToken.None);

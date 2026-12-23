@@ -157,7 +157,7 @@ public class DslWorkflowDefinition
                 new DslNodeContext(node, Document, context, outputs.Contains(node.Id)),
                 _catalog, _clock);
 
-            bindings[node.Id] = context.Node(executor, GateFor(node));
+            bindings[node.Id] = node.Ungated ? context.UngatedNode(executor) : context.Node(executor, GateFor(node));
         }
 
         if (!bindings.TryGetValue(Document.Start, out ExecutorBinding? start))
@@ -329,6 +329,14 @@ public class DslWorkflowDefinition
             builder.RequireApprovers(gate.RequireApprovers);
             builder.ExpiresAfter(gate.ExpiresAfter);
             builder.OnExpiry(ExpiryActionOf(gate.OnExpiryAction), [.. gate.EscalateTo]);
+            if (gate.EscalationWindow is { } window && window > TimeSpan.Zero)
+            {
+                builder.EscalationWindow(window);
+            }
+
+            builder.OnRejection(string.Equals(gate.OnRejection, "returnToNode", StringComparison.Ordinal)
+                ? RejectionAction.ReturnToNode
+                : RejectionAction.DeadStop);
             builder.AllowModification(gate.AllowModification);
             builder.RequireSegregationOfDuties(gate.RequireSegregationOfDuties);
             builder.Locked(gate.Locked);

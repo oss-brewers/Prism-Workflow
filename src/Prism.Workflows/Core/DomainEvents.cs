@@ -111,6 +111,14 @@ public interface IDomainEventSubscriptionStore
 
     /// <summary>Drops every wait for an instance. Called when it terminates, so waits do not outlive it.</summary>
     ValueTask RemoveForInstanceAsync(string instanceId, CancellationToken cancellationToken);
+
+    /// <summary>Deletes every subscription of the instance, satisfied or not. Returns the number removed.</summary>
+    ValueTask<int> DeleteForInstanceAsync(string tenantId, string instanceId, CancellationToken cancellationToken)
+        => throw Erasure.NotSupported(this);
+
+    /// <summary>Deletes every subscription of one tenant, triggers and waits. Returns the number removed.</summary>
+    ValueTask<int> DeleteForTenantAsync(string tenantId, CancellationToken cancellationToken)
+        => throw Erasure.NotSupported(this);
 }
 
 /// <summary>Matching rules shared by every <see cref="IDomainEventSubscriptionStore"/> implementation.</summary>
